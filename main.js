@@ -31,7 +31,7 @@ const TMDB_BASE = 'https://api.themoviedb.org/3';
 const IMAGE_BASE = 'https://image.tmdb.org/t/p/w500';
 const TVMAZE_BASE = 'https://api.tvmaze.com';
 
-export const CURRENT_APP_VERSION = '1.9.0';
+export const CURRENT_APP_VERSION = '1.9.1';
 const CACHE_VERSION = '1.9';
 const ACTIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const ENDED_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -2763,4 +2763,109 @@ function handleToggleSeasonWatched(showId, seasonNum) {
   showToast(allWatched ? `Unmarked Season ${seasonNum} episodes.` : `Marked Season ${seasonNum} as watched!`);
 }
 
+// ==========================================================================
+// PWA Install App Prompt, iOS Safari Guide & Service Worker (v1.9.1)
+// ==========================================================================
+let deferredInstallPrompt = null;
+
+function isStandaloneMode() {
+  return (
+    (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+    window.navigator.standalone === true
+  );
+}
+
+function isIosSafari() {
+  const ua = String(navigator.userAgent || '');
+  const isIos = /iphone|ipad|ipod/i.test(ua);
+  const isSafari = /safari/i.test(ua) && !/crios|fxios|edgios|opios/i.test(ua);
+  return isIos && isSafari;
+}
+
+function initPwaInstall() {
+  const installBtn = document.getElementById('installAppBtn');
+  const iosDialog = document.getElementById('iosInstallDialog');
+
+  if (iosDialog) {
+    iosDialog.addEventListener('close', () => {
+      iosDialog.returnValue = '';
+    });
+
+    // Light-dismiss fallback for browsers without closedBy (e.g. iOS Safari)
+    if (!('closedBy' in HTMLDialogElement.prototype)) {
+      const isOutsideDialog = (e, dialog) => {
+        const r = dialog.getBoundingClientRect();
+        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+      };
+      let pressedOutside = false;
+      iosDialog.addEventListener('pointerdown', (e) => {
+        pressedOutside = isOutsideDialog(e, iosDialog);
+      });
+      iosDialog.addEventListener('pointerup', (e) => {
+        if (pressedOutside && isOutsideDialog(e, iosDialog)) {
+          iosDialog.close();
+        }
+      });
+    }
+  }
+
+  if (installBtn) {
+    if (isStandaloneMode()) {
+      installBtn.hidden = true;
+    } else if (isIosSafari()) {
+      installBtn.hidden = false;
+    }
+
+    installBtn.addEventListener('click', async () => {
+      if (deferredInstallPrompt) {
+        const promptEvent = deferredInstallPrompt;
+        deferredInstallPrompt = null;
+        try {
+          await promptEvent.prompt();
+          const choice = await promptEvent.userChoice;
+          installBtn.hidden = true;
+          if (choice && choice.outcome === 'accepted') {
+            showToast('TV Show Tracker installed!');
+          }
+        } catch (err) {
+          installBtn.hidden = true;
+          console.warn('Install prompt notice:', err);
+        }
+        return;
+      }
+
+      if (isIosSafari() && !isStandaloneMode() && iosDialog && typeof iosDialog.showModal === 'function') {
+        iosDialog.showModal();
+      }
+    });
+  }
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredInstallPrompt = e;
+    if (installBtn && !isStandaloneMode()) {
+      installBtn.hidden = false;
+    }
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    if (installBtn) installBtn.hidden = true;
+    if (iosDialog && iosDialog.open) iosDialog.close();
+    showToast('TV Show Tracker installed to your home screen!');
+  });
+
+  if (
+    'serviceWorker' in navigator &&
+    (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')
+  ) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch((err) => {
+        console.warn('Service worker registration notice:', err);
+      });
+    });
+  }
+}
+
+initPwaInstall();
 init();

@@ -3,9 +3,16 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="TV Tracker">
   <title>TV Show Tracker</title>
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f172a'/%3E%3Crect x='10' y='18' width='44' height='30' rx='6' fill='%230ea5e9'/%3E%3Crect x='14' y='22' width='36' height='22' rx='3' fill='%231e293b'/%3E%3Cpath d='M24 10l8 8 8-8' stroke='%2338bdf8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='32' cy='33' r='5' fill='%23ec4899'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="style.css?v=1.9.0">
+  <link rel="stylesheet" href="style.css?v=1.9.1">
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 </head>
 <body>
@@ -41,6 +48,14 @@
       </div>
 
       <div class="navbar-right">
+        <button type="button" id="installAppBtn" class="install-app-btn" hidden aria-label="Install TV Show Tracker app" title="Install TV Show Tracker App">
+          <svg class="install-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3v12"/>
+            <path d="M7 10l5 5 5-5"/>
+            <path d="M5 21h14"/>
+          </svg>
+          <span class="install-label">Install<span class="install-full-label"> App</span></span>
+        </button>
         <button id="add-show-nav-btn" class="add-show-nav-btn" title="Add New TV Show">
           <span class="plus-icon">+</span> <span class="add-show-text">Add Show</span>
         </button>
@@ -230,14 +245,50 @@
       </button>
     </nav>
 
+    <!-- Native iOS Safari Install Guide Dialog -->
+    <dialog class="ios-install-dialog" id="iosInstallDialog" closedby="any" aria-labelledby="ios-install-title">
+      <div class="ios-dialog-body">
+        <div class="ios-dialog-head">
+          <img class="ios-dialog-icon" src="./icons/apple-touch-icon.png" alt="TV Show Tracker icon">
+          <div>
+            <h1 id="ios-install-title">Install TV Show Tracker</h1>
+            <p class="ios-dialog-sub">Add to your iPhone or iPad Home Screen</p>
+          </div>
+        </div>
+        <ol class="ios-steps">
+          <li>
+            <span class="ios-step-num">1</span>
+            <span>Tap <strong>Share</strong>
+              <svg class="ios-inline-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v12"/>
+                <path d="M8 7l4-4 4 4"/>
+                <path d="M5 13v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>
+              </svg>
+              in Safari&apos;s toolbar.</span>
+          </li>
+          <li>
+            <span class="ios-step-num">2</span>
+            <span>Scroll and tap <strong>Add to Home Screen</strong>.</span>
+          </li>
+          <li>
+            <span class="ios-step-num">3</span>
+            <span>Tap <strong>Add</strong> to launch full-screen anytime.</span>
+          </li>
+        </ol>
+        <form method="dialog" class="ios-dialog-actions">
+          <button type="submit" value="close" class="ios-dialog-close-btn" id="ios-dialog-close-btn" autofocus>Close</button>
+        </form>
+      </div>
+    </dialog>
+
     <!-- Toast Notification Container -->
     <div id="toast-container" class="toast-container"></div>
     
     <footer>
-      <p>Synced with Brian's Theater Cloud | TV Show Tracker v1.9.0</p>
+      <p>Synced with Brian's Theater Cloud | TV Show Tracker v1.9.1</p>
     </footer>
   </div>
 
-  <script src="main.js?v=1.9.0" type="module"></script>
+  <script src="main.js?v=1.9.1" type="module"></script>
 </body>
 </html>

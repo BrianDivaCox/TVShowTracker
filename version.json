@@ -1,12 +1,12 @@
 {
-  "version": "1.9.0",
+  "version": "1.9.1",
   "releaseDate": "2026-12-26",
   "forceReload": true,
   "notes": [
-    "Added fixed mobile bottom tab bar with live counts",
-    "Added slide-over Episode Detail Drawer on card click",
-    "Collapsed empty schedule days into compact summary strip",
-    "Reduced localStorage cache by 90% with safe eviction",
-    "Enforced admin email allowlist and throttled TVmaze requests"
+    "Deployed dedicated Firebase Hosting at bdctv.web.app",
+    "Added in-page PWA Install App button and manifest",
+    "Added iOS Safari Share to Home Screen dialog",
+    "Added lightweight service worker and custom PNG icons",
+    "Kept GitHub Pages master mirror in full sync"
   ]
 }

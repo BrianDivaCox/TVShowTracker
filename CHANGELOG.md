@@ -1,5 +1,15 @@
 # Changelog
 
+## [v1.9.1] - 2026-12-26
+
+### Added
+- Deployed dedicated Firebase Hosting site at bdctv.web.app.
+- Added fail-closed public staging and no-cache headers.
+- Added PWA manifest, service worker, and custom icons.
+- Added in-page Install App button in header bar.
+- Added native iOS Safari Home Screen install dialog.
+- Updated GitHub Pages workflow for PWA assets.
+
 ## [v1.9.0] - 2026-12-26
 
 ### Added
