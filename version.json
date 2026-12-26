@@ -1,11 +1,12 @@
 {
-  "version": "1.8.0",
-  "releaseDate": "2026-11-16",
+  "version": "1.9.0",
+  "releaseDate": "2026-12-26",
+  "forceReload": true,
   "notes": [
-    "Merged TVmaze upcoming episodes when TMDB lags behind",
-    "Added auto-revival protection for network-switched shows like The Circle",
-    "Matched shows via exact TVDB and IMDb external IDs",
-    "Added Force Refresh Show Data button in Settings",
-    "Added clear button in the show filter search bar"
+    "Added fixed mobile bottom tab bar with live counts",
+    "Added slide-over Episode Detail Drawer on card click",
+    "Collapsed empty schedule days into compact summary strip",
+    "Reduced localStorage cache by 90% with safe eviction",
+    "Enforced admin email allowlist and throttled TVmaze requests"
   ]
 }

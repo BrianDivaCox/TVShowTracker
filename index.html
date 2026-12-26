@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>TV Show Tracker</title>
-  <link rel="stylesheet" href="style.css?v=2">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f172a'/%3E%3Crect x='10' y='18' width='44' height='30' rx='6' fill='%230ea5e9'/%3E%3Crect x='14' y='22' width='36' height='22' rx='3' fill='%231e293b'/%3E%3Cpath d='M24 10l8 8 8-8' stroke='%2338bdf8' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ccircle cx='32' cy='33' r='5' fill='%23ec4899'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css?v=1.9.0">
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&display=swap" rel="stylesheet">
 </head>
 <body>
@@ -19,25 +20,36 @@
       </div>
 
       <div class="navbar-center">
-        <nav id="app-tabs" class="app-tabs">
-          <button class="tab-btn active" data-tab="schedule">Schedule</button>
-          <button class="tab-btn" data-tab="current">Current</button>
-          <button class="tab-btn" data-tab="hiatus">Hiatus</button>
-          <button class="tab-btn" data-tab="cancelled">Archive</button>
+        <nav id="app-tabs" class="app-tabs" aria-label="Show categories">
+          <button class="tab-btn active" data-tab="schedule">
+            <span class="tab-label">Schedule</span>
+            <span class="tab-count-badge" data-count-tab="schedule">0</span>
+          </button>
+          <button class="tab-btn" data-tab="current">
+            <span class="tab-label">Current</span>
+            <span class="tab-count-badge" data-count-tab="current">0</span>
+          </button>
+          <button class="tab-btn" data-tab="hiatus">
+            <span class="tab-label">Hiatus</span>
+            <span class="tab-count-badge" data-count-tab="hiatus">0</span>
+          </button>
+          <button class="tab-btn" data-tab="cancelled">
+            <span class="tab-label">Archive</span>
+            <span class="tab-count-badge" data-count-tab="cancelled">0</span>
+          </button>
         </nav>
       </div>
 
       <div class="navbar-right">
         <button id="add-show-nav-btn" class="add-show-nav-btn" title="Add New TV Show">
-          <span class="plus-icon">+</span> Add Show
+          <span class="plus-icon">+</span> <span class="add-show-text">Add Show</span>
         </button>
         <div class="search-container">
           <span class="search-icon">🔍</span>
-          <input type="text" id="search-input" placeholder="Filter shows...">
+          <input type="text" id="search-input" placeholder="Filter shows..." aria-label="Filter shows">
           <button id="search-clear-btn" class="search-clear-btn hidden" title="Clear filter" aria-label="Clear filter">✕</button>
         </div>
-        <button id="admin-toggle-btn" class="settings-icon-btn" title="Sync Settings">⚙️</button>
-        <button id="mobile-menu-btn" class="icon-btn mobile-only" title="Menu">☰</button>
+        <button id="admin-toggle-btn" class="settings-icon-btn" title="Sync Settings" aria-label="Sync Settings">⚙️</button>
       </div>
     </header>
 
@@ -141,14 +153,18 @@
             <div class="admin-user-details">
               <div class="admin-name-row">
                 <span id="admin-user-name" class="admin-user-name">Admin</span>
-                <span class="verified-badge">✓ Verified</span>
+                <span id="admin-verified-badge" class="verified-badge">✓ Verified</span>
               </div>
               <span id="admin-user-email" class="admin-user-email">email@example.com</span>
             </div>
             <button id="admin-signout-btn" class="signout-btn" title="Sign Out">Sign Out</button>
           </div>
 
-          <div class="admin-actions-section">
+          <div id="admin-unauth-notice" class="auth-status-msg error hidden">
+            This account is not on the authorized admin allowlist. Cloud sync controls are disabled.
+          </div>
+
+          <div id="admin-actions-section" class="admin-actions-section">
             <div class="admin-actions">
               <button id="sync-btn" class="sync-btn full-width">
                 <span class="sync-icon">⟳</span> Sync & Organize Spreadsheet
@@ -175,14 +191,53 @@
       </div>
     </main>
 
+    <!-- Episode / Show Detail Slide-Over Drawer -->
+    <div id="detail-drawer-backdrop" class="detail-drawer-backdrop hidden" aria-hidden="true">
+      <aside id="detail-drawer" class="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-show-title">
+        <div id="detail-drawer-content" class="detail-drawer-content"></div>
+      </aside>
+    </div>
+
+    <!-- Fixed Mobile Bottom Navigation Bar (<=600px) -->
+    <nav id="mobile-bottom-nav" class="mobile-bottom-nav" aria-label="Mobile Navigation">
+      <button class="mobile-tab-btn active" data-tab="schedule">
+        <span class="mobile-tab-icon-wrap">
+          <span class="mobile-tab-icon">📅</span>
+          <span class="tab-count-badge mobile-count-badge" data-count-tab="schedule">0</span>
+        </span>
+        <span class="mobile-tab-label">Schedule</span>
+      </button>
+      <button class="mobile-tab-btn" data-tab="current">
+        <span class="mobile-tab-icon-wrap">
+          <span class="mobile-tab-icon">📺</span>
+          <span class="tab-count-badge mobile-count-badge" data-count-tab="current">0</span>
+        </span>
+        <span class="mobile-tab-label">Current</span>
+      </button>
+      <button class="mobile-tab-btn" data-tab="hiatus">
+        <span class="mobile-tab-icon-wrap">
+          <span class="mobile-tab-icon">⏸️</span>
+          <span class="tab-count-badge mobile-count-badge" data-count-tab="hiatus">0</span>
+        </span>
+        <span class="mobile-tab-label">Hiatus</span>
+      </button>
+      <button class="mobile-tab-btn" data-tab="cancelled">
+        <span class="mobile-tab-icon-wrap">
+          <span class="mobile-tab-icon">📦</span>
+          <span class="tab-count-badge mobile-count-badge" data-count-tab="cancelled">0</span>
+        </span>
+        <span class="mobile-tab-label">Archive</span>
+      </button>
+    </nav>
+
     <!-- Toast Notification Container -->
     <div id="toast-container" class="toast-container"></div>
     
     <footer>
-      <p>Synced with Brian's Theater Cloud | TV Show Tracker v1.8.0</p>
+      <p>Synced with Brian's Theater Cloud | TV Show Tracker v1.9.0</p>
     </footer>
   </div>
 
-  <script src="main.js?v=1.8.0" type="module"></script>
+  <script src="main.js?v=1.9.0" type="module"></script>
 </body>
 </html>

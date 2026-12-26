@@ -1,35 +1,53 @@
 # Changelog
 
+## [v1.9.0] - 2026-12-26
+
+### Added
+- Fixed mobile bottom navigation bar with live tab counts.
+- Added slide-over Episode Detail Drawer on card click.
+- Collapsed empty schedule days into compact summary strip.
+- Added stale-tab auto-reload watcher with anti-loop guard.
+- Added inline SVG favicon and crisp poster placeholders.
+
+### Fixed
+- Closed unclosed media query breaking desktop update banner.
+- Enforced admin email allowlist and Firebase ID token writes.
+- Slimmed localStorage cache 90% with automatic LRU eviction.
+- Throttled TVmaze queue and skipped ended archive shows.
+- Fixed Hiatus and Archive double-counting of ended shows.
+- Escaped all HTML sinks and removed inline click handlers.
+- Fixed local date mismatch in smart status calculations.
+
 ## [1.8.0] - 2026-11-16
 
 ### Added
-- Merged TVmaze upcoming episodes when TMDB data lags behind.
-- Auto-revived cancelled shows with upcoming seasons back to Current.
+- Merged TVmaze upcoming episodes when TMDB lags behind.
+- Auto-revived cancelled shows with upcoming seasons to Current.
 - Matched TVmaze shows using exact TVDB and IMDb IDs.
-- Added one-click Force Refresh Show Data button in Settings.
+- Added Force Refresh Show Data button in Settings.
 - Added clear button inside the show filter search bar.
 
 ## [1.7.1] - 2026-10-17
 
 ### Added
-- Added two-year inactivity expiration rule for shows awaiting renewal.
+- Added two-year inactivity rule for shows awaiting renewal.
 - Auto-classified shows dormant over two years as Presumed Ended.
-- Automatically routed dormant unrenewed series to the archive list.
-- Synchronized expiration logic across spreadsheet and cloud database exports.
+- Automatically routed dormant unrenewed series to Archive list.
+- Synchronized expiration logic across spreadsheet and cloud exports.
 
 ## [1.7.0] - 2026-10-17
 
 ### Added
-- Integrated TVmaze secondary database for real-time status verification.
-- Added Awaiting Renewal status badge for between-season series.
+- Integrated TVmaze secondary database for live status verification.
+- Added Awaiting Renewal badge for between-season series.
 - Protected Futurama from premature cancellation and ended labels.
-- Cleaned up confirmed concluded series into the archive list.
-- Synchronized watchlist status across Google Sheets and cloud database.
+- Cleaned up confirmed concluded series into Archive list.
+- Synchronized watchlist status across Sheets and cloud database.
 
 ## [1.6.2] - 2026-09-24
 
 ### Added
-- Added early-season in-progress detection for newly premiered television series.
+- Added early-season detection for newly premiered television series.
 - Moved The Floor to Current with active season badges.
 - Prevented premature season-ended labels on active weekly series.
 - Synchronized categories across Firebase cloud and Google Sheets.
@@ -37,59 +55,59 @@
 ## [1.6.1] - 2026-09-24
 
 ### Fixed
-- Fixed smart status labels for recently aired television episodes.
-- Preserved current shows without false hiatus or season-ended badges.
-- Added one-click sync button to pull latest spreadsheet changes.
-- Updated Firebase database directly from current Google Sheets data.
+- Fixed smart status labels for recently aired episodes.
+- Preserved current shows without false hiatus badges.
+- Added one-click sync to pull latest spreadsheet changes.
+- Updated Firebase database directly from Google Sheets data.
 
 ## [1.6.0] - 2026-09-20
 
 ### Added
 - Migrated watchlist storage to Brian's Theater Firebase cloud.
-- Instant 50-millisecond schedule loading with zero Google quota limits.
+- Instant 50ms schedule loading without Google quota limits.
 - Realtime cloud persistence for newly added television series.
 - Preserved automatic Google Sheets synchronization and backup.
 
 ## [1.5.1] - 2026-09-20
 
 ### Added
-- Added automated update detected popup with instant app reload.
-- Added background version synchronization and polling against version.json.
+- Added update detected popup with instant app reload.
+- Added background version polling against version.json.
 
 ## [1.5.0] - 2026-09-20
 
 ### Added
-- Added dynamic smart status badges replacing generic returning series labels.
-- Automated detection for airing shows, season premieres, and hiatus.
-- Enhanced October schedule population with upcoming season air date lookahead.
-- Preserved spreadsheet column categories with intelligent automatic status classification.
+- Added dynamic smart badges replacing generic returning labels.
+- Automated detection for airing shows, premieres, and hiatus.
+- Enhanced October schedule with upcoming season date lookahead.
+- Preserved spreadsheet categories with smart automatic status classification.
 
 ## [1.4.1] - 2026-09-20
 
 ### Fixed
-- Fixed GitHub Actions duplicate workflow runs and environment deployment errors.
+- Fixed GitHub Actions duplicate runs and deployment errors.
 
 ## [1.4.0] - 2026-09-20
 
 ### Added
-- **Add Show Button**: Added navbar button opening interactive show search modal.
-- **Live TMDB Search**: Instant show search with posters, ratings, and synopses.
-- **One-Click Watchlist Add**: Automatically adds shows to schedule and spreadsheet.
-- **Toast Notifications**: Added animated confirmation alerts for added shows.
+- Added navbar button opening interactive show search modal.
+- Instant TMDB search with posters, ratings, and synopses.
+- Automatically adds selected shows to schedule and spreadsheet.
+- Added animated toast confirmation alerts for added shows.
 
 ### Changed
-- Refined top navigation bar with compact search and controls.
+- Refined top navigation bar with compact search controls.
 
 ## [1.3.4] - 2026-09-19
 
 ### Removed
-- Purged obsolete legacy test files and series data dumps.
-- Removed noisy console error logging across TMDB data fetchers.
+- Purged obsolete legacy test files and data dumps.
+- Removed noisy console errors across TMDB data fetchers.
 
 ## [1.3.3] - 2026-09-19
 
 ### Changed
-- Obfuscated Firebase client configuration to prevent secret scanner alerts.
+- Obfuscated Firebase config to prevent secret scanner alerts.
 
 ## [1.3.2] - 2026-09-19
 
@@ -102,59 +120,59 @@
 ## [1.3.1] - 2026-09-19
 
 ### Changed
-- Streamlined Admin Panel dialog to show only Google Sign-In.
+- Streamlined Admin Panel dialog to show Google Sign-In.
 - Removed verbose explanatory text and quota safety descriptions.
 - Compacted admin modal dialog dimensions for cleaner display.
 
 ## [1.3.0] - 2026-09-19
 
 ### Added
-- **Google Sign-In**: Integrated Firebase Authentication for admin panel access.
-- **Admin Verification**: Displays administrator profile, avatar, and verified badge.
-- **Spreadsheet Quota Shield**: Added 12-hour client caching for Google Sheets reads.
-- **Gated Spreadsheet Sync**: Restricts organization POST actions to authenticated administrators.
+- Integrated Firebase Google Sign-In for admin panel access.
+- Displays administrator profile, avatar, and verified badge.
+- Added 12-hour client caching for Google Sheets reads.
+- Restricted spreadsheet sync actions to authenticated administrators.
 
 ### Changed
-- Upgraded Admin Panel with modern security dialog and sign-out.
+- Upgraded Admin Panel with modern dialog and sign-out.
 - Automated cache invalidation on successful spreadsheet sync operations.
 
 ## [1.2.1] - 2026-09-19
 
 ### Added
-- **Unified Navigation Bar**: Consolidated brand, tabs, search, and settings into one header.
-- **Context Sub-Toolbar**: Streamlined toolbar displaying relevant controls per active tab.
-- **Live Category Counters**: Display live show counts on category tabs automatically.
+- Consolidated brand, tabs, search, and settings into header.
+- Added context toolbar displaying controls per active tab.
+- Display live show counts on category tabs automatically.
 
 ### Changed
-- Streamlined layout into clean 2-tier design eliminating vertical clutter.
+- Streamlined layout into clean two-tier header design.
 - Enhanced compact search input with responsive focus transitions.
 
 ## [1.2.0] - 2026-09-19
 
 ### Added
-- **2-Week Schedule View**: View two stacked weekly rows of upcoming show episodes.
-- **Full Monthly Calendar**: Explore all airing episodes in a clean monthly grid.
-- **Schedule Scope Switcher**: Easily switch between 1-Week, 2-Weeks, and Monthly views.
-- **Interactive Date Navigation**: Browse previous and future weeks or months with ease.
-- **Season Episode Caching**: Fast loading multi-week schedules with cached season data.
+- Added stacked two-week schedule view of upcoming episodes.
+- Added clean monthly calendar grid of airing episodes.
+- Added scope switcher for 1-Week, 2-Weeks, and Month.
+- Added interactive navigation across past and future dates.
+- Added season episode caching for faster multi-week loading.
 
 ### Changed
-- Re-labeled the main navigation tab to Schedule.
-- Enhanced mobile and tablet responsiveness across all calendar views.
+- Re-labeled main navigation tab to Schedule.
+- Enhanced mobile and tablet responsiveness across calendar views.
 
 ## [1.1.0] - 2026-07-06
 
 ### Added
-- **Instant Search Bar**: Added a search bar to instantly filter the weekly calendar and grids by show name.
-- **Custom Sorting**: Added a dropdown on grid tabs to sort shows alphabetically, by next air date, or by popularity.
-- **Mark as Watched Tracking**: Added a button on episode badges to track watched episodes locally. Shows visual feedback (grayed out poster, strikethrough text).
-- **Daily Reminders**: Added a background task that runs at 9:00 AM daily to check for shows airing that night and sends a Windows Toast Notification.
-- **Season Premieres & Finales**: Automatically detect and highlight season premieres and finales using TMDB episode data.
+- Added instant search bar to filter calendar and grids.
+- Added sorting dropdown by name, air date, or popularity.
+- Added local watched episode checkboxes with visual feedback.
+- Added 9 AM daily Windows Toast episode reminders.
+- Highlighted season premieres and finales using TMDB data.
 
 ### Changed
-- Re-themed the application to a premium deep dark blue background with Sky Blue highlights for buttons and active states.
-- Re-styled "New This Week" badges to specifically target Season Premieres (Pink) and Season Finales (Amber).
-- Reduced the visual size of the weekly calendar by constraining app max-width to 1300px and reducing internal padding.
+- Re-themed app in dark blue with Sky Blue accents.
+- Styled Premiere badges pink and Finale badges amber.
+- Constrained calendar max-width to 1300px for compact layout.
 
 ### Removed
-- Removed the hardcoded 500px minimum height for calendar day columns.
+- Removed hardcoded 500px minimum height for day columns.

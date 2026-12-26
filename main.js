@@ -14,7 +14,15 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const provider = new GoogleAuthProvider();
 
+// Explicit admin allowlist matching Brian's Theater Firebase RTDB rules
+const ADMIN_EMAIL_ALLOWLIST = new Set([
+  'briandivacox@gmail.com',
+  'brian@brianstheater.com',
+  'brian.diva.cox@gmail.com'
+]);
+
 let currentUser = null;
+let isAdminUser = false;
 
 const FIREBASE_WATCHLIST_URL = 'https://brianstheater-default-rtdb.firebaseio.com/tvWatchlist.json';
 const SHEET_URL = 'https://script.google.com/macros/s/AKfycbxWTdLR5Y5guXF5pCW-hhZW42XD_EoBu7hQI3bhAwUiqwHmXvWoCWN-zYKUsgfOz2Y/exec?sheet=data';
@@ -23,7 +31,150 @@ const TMDB_BASE = 'https://api.themoviedb.org/3';
 const IMAGE_BASE = 'https://image.tmdb.org/t/p/w500';
 const TVMAZE_BASE = 'https://api.tvmaze.com';
 
-export const CURRENT_APP_VERSION = '1.8.0';
+export const CURRENT_APP_VERSION = '1.9.0';
+const CACHE_VERSION = '1.9';
+const ACTIVE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ENDED_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const AUTO_RELOAD_GUARD_KEY = 'tvshows_last_auto_reload_ts';
+const AUTO_RELOAD_COOLDOWN_MS = 60 * 1000;
+
+// Inline SVG Data-URI Placeholders (zero external placeholder dependencies)
+const PLACEHOLDER_POSTER = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 300'%3E%3Crect width='200' height='300' fill='%231e293b'/%3E%3Crect x='54' y='105' width='92' height='62' rx='10' fill='%23334155' stroke='%23475569' stroke-width='3'/%3E%3Cpath d='M82 90l18 15 18-15' stroke='%230ea5e9' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ctext x='100' y='198' text-anchor='middle' fill='%2394a3b8' font-family='sans-serif' font-size='14' font-weight='600'%3ENo Poster%3C/text%3E%3C/svg%3E";
+const PLACEHOLDER_BACKDROP = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 180'%3E%3Crect width='320' height='180' fill='%231e293b'/%3E%3Crect x='120' y='52' width='80' height='54' rx='9' fill='%23334155' stroke='%23475569' stroke-width='3'/%3E%3Cpath d='M144 38l16 14 16-14' stroke='%230ea5e9' stroke-width='4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3Ctext x='160' y='136' text-anchor='middle' fill='%2394a3b8' font-family='sans-serif' font-size='13' font-weight='600'%3ENo Image%3C/text%3E%3C/svg%3E";
+const PLACEHOLDER_AVATAR = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='32' fill='%23334155'/%3E%3Ccircle cx='32' cy='25' r='11' fill='%2394a3b8'/%3E%3Cpath d='M14 54c4-11 32-11 36 0' fill='%2394a3b8'/%3E%3C/svg%3E";
+
+// Strict HTML Escaping (incl. single quotes)
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Local Date Helpers (eliminates UTC vs. local timezone off-by-one bugs)
+function getLocalDateStr(dateObj = new Date()) {
+  const y = dateObj.getFullYear();
+  const m = String(dateObj.getMonth() + 1).padStart(2, '0');
+  const d = String(dateObj.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function getLocalMidnight(dateObj = new Date()) {
+  return new Date(dateObj.getFullYear(), dateObj.getMonth(), dateObj.getDate());
+}
+
+function parseAirDateLocal(airDateStr) {
+  if (!airDateStr || typeof airDateStr !== 'string') return null;
+  const parts = airDateStr.slice(0, 10).split('-').map(n => parseInt(n, 10));
+  if (parts.length !== 3 || parts.some(isNaN)) return null;
+  return new Date(parts[0], parts[1] - 1, parts[2]);
+}
+
+// Safe localStorage wrapper with automatic LRU/oldest-cache eviction on QuotaExceededError
+function evictOldestShowCaches(minToEvict = 12) {
+  try {
+    const legacyKeys = [];
+    const cacheEntries = [];
+
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (k.startsWith('tvmaze_')) {
+        legacyKeys.push(k);
+      } else if (k.startsWith('tmdb_cache_')) {
+        let ts = 0;
+        let version = '';
+        try {
+          const parsed = JSON.parse(localStorage.getItem(k) || '{}');
+          ts = Number(parsed.cachedAt || parsed.timestamp || 0);
+          version = parsed.cacheVersion || '';
+        } catch (e) {
+          ts = 0;
+        }
+        if (version !== CACHE_VERSION) {
+          legacyKeys.push(k);
+        } else {
+          cacheEntries.push({ key: k, ts });
+        }
+      }
+    }
+
+    if (legacyKeys.length > 0) {
+      legacyKeys.forEach(k => {
+        try { localStorage.removeItem(k); } catch (e) {}
+      });
+      return legacyKeys.length;
+    }
+
+    if (cacheEntries.length === 0) return 0;
+    cacheEntries.sort((a, b) => a.ts - b.ts);
+    const count = Math.max(minToEvict, Math.ceil(cacheEntries.length * 0.2));
+    const toRemove = cacheEntries.slice(0, count);
+    toRemove.forEach(item => {
+      try { localStorage.removeItem(item.key); } catch (e) {}
+    });
+    return toRemove.length;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function safeLocalStorageSet(key, valueStr) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      localStorage.setItem(key, valueStr);
+      return true;
+    } catch (err) {
+      const evicted = evictOldestShowCaches(15);
+      if (evicted === 0) return false;
+    }
+  }
+  return false;
+}
+
+function purgeLegacyBloatedCaches() {
+  try {
+    const keysToRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (k.startsWith('tvmaze_')) {
+        keysToRemove.push(k);
+      } else if (k.startsWith('tmdb_cache_')) {
+        try {
+          const raw = localStorage.getItem(k);
+          const parsed = JSON.parse(raw || '{}');
+          if (parsed.cacheVersion !== CACHE_VERSION) {
+            keysToRemove.push(k);
+          }
+        } catch (e) {
+          keysToRemove.push(k);
+        }
+      }
+    }
+    keysToRemove.forEach(k => {
+      try { localStorage.removeItem(k); } catch (e) {}
+    });
+  } catch (e) {}
+}
+
+// Strict Admin Authorization Gate
+function isAuthorizedAdmin(user) {
+  if (!user || user.emailVerified !== true || !user.email) return false;
+  return ADMIN_EMAIL_ALLOWLIST.has(user.email.trim().toLowerCase());
+}
+
+async function getAdminIdToken() {
+  if (!currentUser || !isAuthorizedAdmin(currentUser)) return null;
+  try {
+    return await currentUser.getIdToken();
+  } catch (e) {
+    return null;
+  }
+}
 
 // Version Comparison Helper
 function isNewerVersion(current, remote) {
@@ -39,16 +190,31 @@ function isNewerVersion(current, remote) {
   return false;
 }
 
-// Render Animated Floating Update Banner
+async function performCacheBustedReload(targetVersion) {
+  safeLocalStorageSet(AUTO_RELOAD_GUARD_KEY, String(Date.now()));
+  if (targetVersion) {
+    safeLocalStorageSet('tvshows_app_version', targetVersion);
+  }
+  if ('caches' in window) {
+    try {
+      const keys = await caches.keys();
+      for (const k of keys) await caches.delete(k);
+    } catch (e) {}
+  }
+  window.location.href = window.location.pathname + '?v=' + Date.now() + window.location.hash;
+}
+
+// Render Animated Floating Update Banner (all fields strictly escaped)
 function showUpdateBanner(updateData) {
   if (document.getElementById('app-update-banner')) return;
-  
+
   const dismissed = sessionStorage.getItem('dismissed_update_version');
   if (dismissed === updateData.version) return;
 
+  const safeVersion = escapeHtml(updateData.version || '');
   const notesList = Array.isArray(updateData.notes) && updateData.notes.length > 0
-    ? updateData.notes.map(note => `<li>${note}</li>`).join('')
-    : '<li>Performance improvements & bug fixes</li>';
+    ? updateData.notes.map(note => `<li>${escapeHtml(note)}</li>`).join('')
+    : '<li>Performance improvements &amp; bug fixes</li>';
 
   const banner = document.createElement('div');
   banner.id = 'app-update-banner';
@@ -59,10 +225,10 @@ function showUpdateBanner(updateData) {
         <span class="app-update-icon">🚀</span>
         <div>
           <div class="app-update-heading">App Update Available!</div>
-          <div class="app-update-subheading">New Version v${updateData.version} is ready</div>
+          <div class="app-update-subheading">New Version v${safeVersion} is ready</div>
         </div>
       </div>
-      <span class="app-update-version-pill">v${updateData.version}</span>
+      <span class="app-update-version-pill">v${safeVersion}</span>
     </div>
     <div class="app-update-notes">
       <ul>${notesList}</ul>
@@ -82,15 +248,8 @@ function showUpdateBanner(updateData) {
     banner.classList.add('visible');
   });
 
-  document.getElementById('btn-force-update-app').addEventListener('click', async () => {
-    localStorage.setItem('tvshows_app_version', updateData.version);
-    if ('caches' in window) {
-      try {
-        const keys = await caches.keys();
-        for (let k of keys) await caches.delete(k);
-      } catch (e) {}
-    }
-    window.location.href = window.location.pathname + '?v=' + Date.now() + window.location.hash;
+  document.getElementById('btn-force-update-app').addEventListener('click', () => {
+    performCacheBustedReload(updateData.version);
   });
 
   document.getElementById('btn-dismiss-update-app').addEventListener('click', () => {
@@ -100,17 +259,28 @@ function showUpdateBanner(updateData) {
   });
 }
 
-// Background Version Checker
-async function checkAppVersion() {
+// Background Version Checker + Stale-Tab Auto-Reload Watcher (60s anti-loop guard)
+let lastVersionCheckTs = 0;
+async function checkAppVersion(forceCheck = false) {
+  const now = Date.now();
+  if (!forceCheck && now - lastVersionCheckTs < 20000) return;
+  lastVersionCheckTs = now;
+
   try {
-    const res = await fetch(`./version.json?t=${Date.now()}`, { cache: 'no-store' }).catch(() => null);
+    const res = await fetch(`./version.json?t=${now}`, { cache: 'no-store' }).catch(() => null);
     if (!res || !res.ok) return;
     const data = await res.json();
     if (data && data.version) {
       if (isNewerVersion(CURRENT_APP_VERSION, data.version)) {
+        const lastReloadTs = Number(localStorage.getItem(AUTO_RELOAD_GUARD_KEY) || 0);
+        const canAutoReload = (now - lastReloadTs) >= AUTO_RELOAD_COOLDOWN_MS;
+        if (canAutoReload && (data.forceReload === true || document.visibilityState === 'hidden')) {
+          await performCacheBustedReload(data.version);
+          return;
+        }
         showUpdateBanner(data);
       } else {
-        localStorage.setItem('tvshows_app_version', data.version);
+        safeLocalStorageSet('tvshows_app_version', data.version);
       }
     }
   } catch (err) {}
@@ -120,6 +290,195 @@ window.checkAppVersion = checkAppVersion;
 window.showUpdateBanner = showUpdateBanner;
 window.CURRENT_APP_VERSION = CURRENT_APP_VERSION;
 
+// Shared TVmaze Rate-Limited Queue (max concurrency 2, ~600ms spacing, HTTP 429 backoff)
+class TVmazeQueue {
+  constructor(maxConcurrency = 2, minSpacingMs = 600) {
+    this.maxConcurrency = maxConcurrency;
+    this.minSpacingMs = minSpacingMs;
+    this.activeCount = 0;
+    this.queue = [];
+    this.nextAllowedTime = 0;
+    this.cooldownUntil = 0;
+  }
+
+  schedule(fn) {
+    return new Promise((resolve, reject) => {
+      this.queue.push({ fn, resolve, reject });
+      this._drain();
+    });
+  }
+
+  _drain() {
+    while (this.activeCount < this.maxConcurrency && this.queue.length > 0) {
+      const task = this.queue.shift();
+      this.activeCount++;
+      this._runTask(task);
+    }
+  }
+
+  async _runTask(task) {
+    try {
+      const now = Date.now();
+      const waitUntil = Math.max(this.nextAllowedTime, this.cooldownUntil);
+      const delay = Math.max(0, waitUntil - now);
+      this.nextAllowedTime = Math.max(now, waitUntil) + this.minSpacingMs;
+      if (delay > 0) {
+        await new Promise(r => setTimeout(r, delay));
+      }
+      const result = await task.fn();
+      task.resolve(result);
+    } catch (err) {
+      task.reject(err);
+    } finally {
+      this.activeCount--;
+      this._drain();
+    }
+  }
+
+  backoff(ms) {
+    const target = Date.now() + ms;
+    if (target > this.cooldownUntil) {
+      this.cooldownUntil = target;
+    }
+  }
+}
+
+const tvmazeQueue = new TVmazeQueue(2, 600);
+
+async function fetchTVmazeJson(url, maxRetries = 2) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    const res = await tvmazeQueue.schedule(() =>
+      fetch(url).catch(() => null)
+    );
+    if (!res) {
+      // Network/CORS error (often triggered by 429 without CORS headers) -> brief backoff
+      if (attempt < maxRetries) {
+        const waitMs = 1500 * (attempt + 1);
+        tvmazeQueue.backoff(waitMs);
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      return null;
+    }
+    if (res.status === 429) {
+      const retryAfterSec = parseInt(res.headers.get('Retry-After') || '0', 10);
+      const waitMs = retryAfterSec > 0 ? retryAfterSec * 1000 : 1500 * (attempt + 1);
+      tvmazeQueue.backoff(waitMs);
+      if (attempt < maxRetries) {
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      return null;
+    }
+    if (!res.ok) return null;
+    try {
+      return await res.json();
+    } catch (e) {
+      return null;
+    }
+  }
+  return null;
+}
+
+// Slim TMDB + TVmaze object by ~90% for compact localStorage (< 400 KB across 149 shows)
+function truncateText(text, maxLen) {
+  if (!text || typeof text !== 'string') return '';
+  const clean = text.trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, maxLen - 1).trimEnd() + '…';
+}
+
+function slimEpisode(ep, overviewMax = 160) {
+  if (!ep || !ep.air_date) return null;
+  return {
+    id: ep.id || `ep-${ep.season_number}-${ep.episode_number}`,
+    season_number: Number(ep.season_number) || 0,
+    episode_number: Number(ep.episode_number) || 0,
+    name: ep.name || 'TBA',
+    air_date: ep.air_date,
+    episode_type: ep.episode_type || (Number(ep.episode_number) === 1 ? 'premiere' : 'standard'),
+    runtime: ep.runtime || null,
+    overview: truncateText(ep.overview || '', overviewMax)
+  };
+}
+
+function slimShowData(rawShow, isEndedOrArchived = false) {
+  const cutoffDate = getLocalMidnight();
+  cutoffDate.setDate(cutoffDate.getDate() - 45);
+  const cutoffStr = getLocalDateStr(cutoffDate);
+
+  const rawEps = Array.isArray(rawShow.current_season_episodes) ? rawShow.current_season_episodes : [];
+  let slimmedEps = [];
+  if (!isEndedOrArchived && rawEps.length > 0) {
+    // Keep episodes from the last 45 days onward, or up to the latest 20 of the current season
+    const recentOrFuture = rawEps.filter(ep => ep && ep.air_date && ep.air_date >= cutoffStr);
+    const sourceEps = recentOrFuture.length > 0 ? recentOrFuture : rawEps.slice(-16);
+    slimmedEps = sourceEps.slice(0, 32).map(ep => slimEpisode(ep, 140)).filter(Boolean);
+  }
+
+  let slimSeasons = [];
+  if (Array.isArray(rawShow.seasons)) {
+    const regSeasons = rawShow.seasons.filter(s => s && s.season_number > 0);
+    const todayStr = getLocalDateStr();
+    const keepSet = new Map();
+    regSeasons.slice(-2).forEach(s => keepSet.set(s.season_number, s));
+    regSeasons.forEach(s => {
+      if (s.air_date && s.air_date >= todayStr) keepSet.set(s.season_number, s);
+    });
+    slimSeasons = Array.from(keepSet.values()).map(s => ({
+      season_number: s.season_number,
+      name: s.name || `Season ${s.season_number}`,
+      air_date: s.air_date || null,
+      episode_count: s.episode_count || 0
+    }));
+  }
+
+  const networkName =
+    rawShow.network ||
+    (Array.isArray(rawShow.networks) && rawShow.networks[0] && rawShow.networks[0].name) ||
+    (rawShow.tvmaze && rawShow.tvmaze.network) ||
+    '';
+
+  const primaryRuntime =
+    (typeof rawShow.episode_run_time === 'number' ? rawShow.episode_run_time : null) ||
+    (Array.isArray(rawShow.episode_run_time) && rawShow.episode_run_time[0]) ||
+    (rawShow.next_episode_to_air && rawShow.next_episode_to_air.runtime) ||
+    (rawShow.last_episode_to_air && rawShow.last_episode_to_air.runtime) ||
+    null;
+
+  const genres = Array.isArray(rawShow.genres)
+    ? rawShow.genres.slice(0, 3).map(g => (typeof g === 'string' ? g : (g && g.name) || '')).filter(Boolean)
+    : [];
+
+  return {
+    id: rawShow.id,
+    name: rawShow.name || '',
+    poster_path: rawShow.poster_path || null,
+    backdrop_path: rawShow.backdrop_path || null,
+    status: rawShow.status || '',
+    popularity: Number(rawShow.popularity) || 0,
+    vote_average: rawShow.vote_average ? Number(Number(rawShow.vote_average).toFixed(1)) : null,
+    first_air_date: rawShow.first_air_date || null,
+    last_air_date: rawShow.last_air_date || null,
+    number_of_seasons: rawShow.number_of_seasons || 0,
+    episode_run_time: primaryRuntime,
+    network: networkName,
+    genres,
+    overview: truncateText(rawShow.overview || '', 260),
+    next_episode_to_air: slimEpisode(rawShow.next_episode_to_air, 180),
+    last_episode_to_air: slimEpisode(rawShow.last_episode_to_air, 180),
+    seasons: slimSeasons,
+    current_season_episodes: slimmedEps,
+    tvmaze: rawShow.tvmaze ? {
+      id: rawShow.tvmaze.id || null,
+      status: rawShow.tvmaze.status || '',
+      ended: rawShow.tvmaze.ended || null,
+      network: rawShow.tvmaze.network || ''
+    } : null,
+    cachedAt: Date.now()
+  };
+}
+
 let globalWatchList = [];
 let sheetCategoryMap = {};
 let globalShowsData = [];
@@ -128,23 +487,46 @@ let searchQuery = '';
 let currentSort = 'alpha';
 let currentScope = '1week'; // '1week', '2week', 'month'
 let currentOffset = 0; // navigation offset relative to today
-let watchedHistory = JSON.parse(localStorage.getItem('tvshows-watched')) || {};
+let showQuietDays = false;
+let activeDrawerContext = null; // { showId, season, episode }
 
-window.toggleWatched = function(showId, season, ep) {
+let watchedHistory = {};
+try {
+  watchedHistory = JSON.parse(localStorage.getItem('tvshows-watched') || '{}') || {};
+} catch (e) {
+  watchedHistory = {};
+}
+
+function toggleWatchedEpisode(showId, season, ep) {
   const key = `${showId}-S${season}E${ep}`;
   if (watchedHistory[key]) {
     delete watchedHistory[key];
   } else {
     watchedHistory[key] = true;
   }
-  localStorage.setItem('tvshows-watched', JSON.stringify(watchedHistory));
-  renderView(); // Re-render to update UI
-};
+  safeLocalStorageSet('tvshows-watched', JSON.stringify(watchedHistory));
+  renderView();
+  if (activeDrawerContext && String(activeDrawerContext.showId) === String(showId)) {
+    openDetailDrawer(showId, activeDrawerContext.season, activeDrawerContext.episode);
+  }
+}
+
+window.toggleWatched = toggleWatchedEpisode;
+
+function switchTab(targetTab) {
+  currentTab = targetTab;
+  document.querySelectorAll('.tab-btn, .mobile-tab-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-tab') === targetTab);
+  });
+  renderView();
+}
 
 async function init() {
+  purgeLegacyBloatedCaches();
   renderLoading("Syncing with your Watchlist...");
+
   try {
-    // 1. Fetch Watchlist from Brian's Theater Firebase RTDB (lightning-fast 50ms read, zero Google Apps Script quota)
+    // 1. Fetch Watchlist from Brian's Theater Firebase RTDB
     let watchList = [];
     sheetCategoryMap = {};
 
@@ -168,13 +550,11 @@ async function init() {
           });
 
           if (watchList.length > 0) {
-            try {
-              localStorage.setItem('tvshows_watchlist_cache', JSON.stringify({
-                timestamp: Date.now(),
-                source: 'firebase',
-                data: fbData
-              }));
-            } catch (e) {}
+            safeLocalStorageSet('tvshows_watchlist_cache', JSON.stringify({
+              timestamp: Date.now(),
+              source: 'firebase',
+              data: fbData
+            }));
           }
         }
       }
@@ -206,7 +586,7 @@ async function init() {
               const colCats = ['current', 'hiatus', 'cancelled'];
               for (let i = 1; i < rows.length; i++) {
                 for (let col = 0; col < 3; col++) {
-                  let cell = rows[i][col];
+                  const cell = rows[i][col];
                   if (typeof cell === 'string' && cell.trim() !== '') {
                     const cleanTitle = cell.trim();
                     sheetCategoryMap[cleanTitle.toLowerCase()] = colCats[col] || 'current';
@@ -234,7 +614,7 @@ async function init() {
       if (sheetResult.data && sheetResult.data.length > 0 && sheetResult.data[0][0] === "Current") {
         for (let i = 1; i < sheetResult.data.length; i++) {
           for (let col = 0; col < 3; col++) {
-            let cell = sheetResult.data[i][col];
+            const cell = sheetResult.data[i][col];
             if (typeof cell === 'string' && cell.trim() !== '') {
               const cleanTitle = cell.trim();
               sheetCategoryMap[cleanTitle.toLowerCase()] = colCategories[col] || 'current';
@@ -244,9 +624,9 @@ async function init() {
         }
       } else if (sheetResult.data) {
         for (let i = 1; i < sheetResult.data.length; i++) {
-          let cell = sheetResult.data[i][0];
+          const cell = sheetResult.data[i][0];
           if (typeof cell === 'string' && cell.trim() !== '') {
-            let items = cell.split('\n');
+            const items = cell.split('\n');
             items.forEach(item => {
               const cleanTitle = item.trim();
               if (cleanTitle !== '') {
@@ -264,71 +644,135 @@ async function init() {
     }
 
     globalWatchList = watchList;
-    // 2. Fetch TMDB Data for each show in batches to avoid rate limits
-    let shows = [];
-    let needsApiDelay = false;
-    
-    for (let i = 0; i < watchList.length; i += 10) {
-      renderLoading(`Fetching API data for shows ${i+1} to ${Math.min(i+10, watchList.length)} of ${watchList.length}...`);
-      const batch = watchList.slice(i, i + 10);
-      
+
+    // 2. Fetch TMDB (+ throttled TVmaze for non-ended shows) in polite batches
+    const shows = [];
+    const batchSize = 6;
+
+    for (let i = 0; i < watchList.length; i += batchSize) {
+      let needsApiDelay = false;
+      renderLoading(`Syncing shows ${i + 1} to ${Math.min(i + batchSize, watchList.length)} of ${watchList.length}...`);
+      const batch = watchList.slice(i, i + batchSize);
+
       const batchPromises = batch.map(async (query) => {
+        const sheetCat = sheetCategoryMap[query.toLowerCase()] || 'current';
         const cacheKey = `tmdb_cache_${query}`;
         const cached = localStorage.getItem(cacheKey);
         if (cached) {
           try {
             const parsed = JSON.parse(cached);
-            // Check if cache is v1.8+ (includes TVmaze episodes) and less than 24 hours old
-            if (parsed.cacheVersion === '1.8' && Date.now() - parsed.timestamp < 24 * 60 * 60 * 1000 && parsed.data) {
-              return parsed.data; // Return instantly from cache!
+            const cachedAt = Number(parsed.cachedAt || parsed.timestamp || 0);
+            const ttl = sheetCat === 'cancelled' ? ENDED_CACHE_TTL_MS : ACTIVE_CACHE_TTL_MS;
+            if (parsed.cacheVersion === CACHE_VERSION && Date.now() - cachedAt < ttl && parsed.data) {
+              return parsed.data;
             }
           } catch (e) {
-            // Ignore parse errors and re-fetch
+            // Re-fetch on corrupt cache entry
           }
         }
-        
-        needsApiDelay = true; // We actually hit the network, so we must delay
-        return fetchShowData(query, cacheKey).catch(() => null);
+
+        needsApiDelay = true;
+        return fetchShowData(query, cacheKey, null, sheetCat).catch(() => null);
       });
-      
+
       const batchResults = await Promise.all(batchPromises);
-      shows = shows.concat(batchResults);
-      
-      // Brief pause between batches ONLY if we actually hit the API
-      if (needsApiDelay && i + 10 < watchList.length) {
-        await new Promise(r => setTimeout(r, 500));
-        needsApiDelay = false;
+      shows.push(...batchResults);
+
+      if (needsApiDelay && i + batchSize < watchList.length) {
+        await new Promise(r => setTimeout(r, 250));
       }
     }
-    
+
     // Filter out failed searches and attach sheet column category
     globalShowsData = shows.filter(s => s !== null).map(s => {
       const titleLower = (s.name || '').toLowerCase();
-      s.sheetCategory = sheetCategoryMap[titleLower] || 'current';
+      s.sheetCategory = sheetCategoryMap[titleLower] || s.sheetCategory || 'current';
       return s;
     });
-    
-    // 3. Setup Tabs
-    const appTabs = document.getElementById('app-tabs');
-    const tabBtns = document.querySelectorAll('.tab-btn');
-    tabBtns.forEach(btn => {
-      btn.addEventListener('click', (e) => {
-        tabBtns.forEach(b => b.classList.remove('active'));
-        e.target.classList.add('active');
-        currentTab = e.target.getAttribute('data-tab');
-        appTabs.classList.remove('open'); // Close mobile menu if open
-        renderView();
+
+    // 3. Setup Desktop Tabs & Fixed Mobile Bottom Tab Bar
+    document.querySelectorAll('.tab-btn, .mobile-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const targetTab = btn.getAttribute('data-tab');
+        if (targetTab) switchTab(targetTab);
       });
     });
-    
-    // Setup Mobile Menu Toggle
-    const mobileMenuBtn = document.getElementById('mobile-menu-btn');
-    if (mobileMenuBtn) {
-      mobileMenuBtn.addEventListener('click', () => {
-        appTabs.classList.toggle('open');
+
+    // Delegated click listener for Calendar / Grid cards, Watch toggles & Quiet-day toggles
+    const calendarContainer = document.getElementById('calendar-container');
+    if (calendarContainer) {
+      calendarContainer.addEventListener('click', (e) => {
+        const watchBtn = e.target.closest('[data-action="toggle-watched"]');
+        if (watchBtn) {
+          e.stopPropagation();
+          const sId = watchBtn.getAttribute('data-show-id');
+          const season = Number(watchBtn.getAttribute('data-season'));
+          const ep = Number(watchBtn.getAttribute('data-episode'));
+          if (sId && !isNaN(season) && !isNaN(ep)) {
+            toggleWatchedEpisode(sId, season, ep);
+          }
+          return;
+        }
+
+        const quietToggle = e.target.closest('[data-action="toggle-quiet-days"]');
+        if (quietToggle) {
+          showQuietDays = !showQuietDays;
+          renderView();
+          return;
+        }
+
+        const cardEl = e.target.closest('[data-action="open-drawer"]');
+        if (cardEl) {
+          const sId = cardEl.getAttribute('data-show-id');
+          const seasonAttr = cardEl.getAttribute('data-season');
+          const epAttr = cardEl.getAttribute('data-episode');
+          const season = seasonAttr !== null && seasonAttr !== '' ? Number(seasonAttr) : null;
+          const ep = epAttr !== null && epAttr !== '' ? Number(epAttr) : null;
+          if (sId) openDetailDrawer(sId, season, ep);
+        }
       });
     }
-    
+
+    // Setup Episode / Show Detail Drawer events
+    const drawerBackdrop = document.getElementById('detail-drawer-backdrop');
+    const drawerContent = document.getElementById('detail-drawer-content');
+    if (drawerBackdrop) {
+      drawerBackdrop.addEventListener('click', (e) => {
+        if (e.target === drawerBackdrop) closeDetailDrawer();
+      });
+    }
+    if (drawerContent) {
+      drawerContent.addEventListener('click', (e) => {
+        if (e.target.closest('[data-action="close-drawer"]')) {
+          closeDetailDrawer();
+          return;
+        }
+        const watchBtn = e.target.closest('[data-action="toggle-watched"]');
+        if (watchBtn) {
+          e.stopPropagation();
+          const sId = watchBtn.getAttribute('data-show-id');
+          const season = Number(watchBtn.getAttribute('data-season'));
+          const ep = Number(watchBtn.getAttribute('data-episode'));
+          if (sId && !isNaN(season) && !isNaN(ep)) {
+            toggleWatchedEpisode(sId, season, ep);
+          }
+          return;
+        }
+        const bulkBtn = e.target.closest('[data-action="mark-season-watched"]');
+        if (bulkBtn) {
+          const sId = bulkBtn.getAttribute('data-show-id');
+          const season = Number(bulkBtn.getAttribute('data-season'));
+          handleToggleSeasonWatched(sId, season);
+          return;
+        }
+        const removeBtn = e.target.closest('[data-action="remove-show"]');
+        if (removeBtn) {
+          const sId = removeBtn.getAttribute('data-show-id');
+          handleRemoveShow(sId);
+        }
+      });
+    }
+
     // Setup Search & Sort
     const searchInputEl = document.getElementById('search-input');
     const searchClearBtn = document.getElementById('search-clear-btn');
@@ -350,20 +794,23 @@ async function init() {
         searchInputEl.focus();
       });
     }
-    
-    document.getElementById('sort-select').addEventListener('change', (e) => {
-      currentSort = e.target.value;
-      renderView();
-    });
+
+    const sortSelect = document.getElementById('sort-select');
+    if (sortSelect) {
+      sortSelect.addEventListener('change', (e) => {
+        currentSort = e.target.value;
+        renderView();
+      });
+    }
 
     // Setup Schedule Scope Switcher (1 Week / 2 Weeks / Month)
     const scopeBtns = document.querySelectorAll('.scope-btn');
     scopeBtns.forEach(btn => {
-      btn.addEventListener('click', (e) => {
+      btn.addEventListener('click', () => {
         scopeBtns.forEach(b => b.classList.remove('active'));
-        e.target.classList.add('active');
-        currentScope = e.target.getAttribute('data-scope');
-        currentOffset = 0; // reset offset when switching scopes
+        btn.classList.add('active');
+        currentScope = btn.getAttribute('data-scope');
+        currentOffset = 0;
         renderView();
       });
     });
@@ -379,42 +826,51 @@ async function init() {
         renderView();
       });
     }
-
     if (nextBtn) {
       nextBtn.addEventListener('click', () => {
         currentOffset++;
         renderView();
       });
     }
-
     if (todayBtn) {
       todayBtn.addEventListener('click', () => {
         currentOffset = 0;
         renderView();
       });
     }
-    
-    // 4. Render Initial View
+
+    // 4. Render Initial View & Live Count Badges
     renderView();
 
-    // 5. Version Check & Real-time Update Detection
-    checkAppVersion();
-    setInterval(checkAppVersion, 5 * 60 * 1000);
-    window.addEventListener('focus', checkAppVersion);
-    
+    // 5. Version Check & Stale-Tab Auto-Reload Watcher
+    checkAppVersion(true);
+    setInterval(() => checkAppVersion(false), 5 * 60 * 1000);
+    window.addEventListener('focus', () => checkAppVersion(false));
+    document.addEventListener('visibilitychange', () => {
+      checkAppVersion(false);
+    });
+
     // 6. Setup Admin Modal & Firebase Google Auth
     const adminModal = document.getElementById('admin-modal');
-    document.getElementById('admin-toggle-btn').addEventListener('click', () => {
-      adminModal.classList.remove('hidden');
-    });
-    document.getElementById('admin-close-btn').addEventListener('click', () => {
-      adminModal.classList.add('hidden');
-    });
-    adminModal.addEventListener('click', (e) => {
-      if (e.target === adminModal) {
+    const adminToggleBtn = document.getElementById('admin-toggle-btn');
+    const adminCloseBtn = document.getElementById('admin-close-btn');
+    if (adminToggleBtn && adminModal) {
+      adminToggleBtn.addEventListener('click', () => {
+        adminModal.classList.remove('hidden');
+      });
+    }
+    if (adminCloseBtn && adminModal) {
+      adminCloseBtn.addEventListener('click', () => {
         adminModal.classList.add('hidden');
-      }
-    });
+      });
+    }
+    if (adminModal) {
+      adminModal.addEventListener('click', (e) => {
+        if (e.target === adminModal) {
+          adminModal.classList.add('hidden');
+        }
+      });
+    }
 
     const googleSignInBtn = document.getElementById('google-signin-btn');
     const authStatusMsg = document.getElementById('auth-status-msg');
@@ -431,7 +887,7 @@ async function init() {
           console.error("Google Auth error:", err);
           if (authStatusMsg) {
             if (err.code === 'auth/unauthorized-domain') {
-              authStatusMsg.innerHTML = `Domain not authorized. Add <strong>${window.location.hostname}</strong> in Firebase Console &rarr; Auth &rarr; Settings &rarr; Authorized domains.`;
+              authStatusMsg.innerHTML = `Domain not authorized. Add <strong>${escapeHtml(window.location.hostname)}</strong> in Firebase Console &rarr; Auth &rarr; Settings &rarr; Authorized domains.`;
             } else if (err.code === 'auth/popup-closed-by-user') {
               authStatusMsg.textContent = 'Sign-in cancelled.';
             } else {
@@ -459,18 +915,18 @@ async function init() {
 
     onAuthStateChanged(auth, (user) => {
       currentUser = user;
+      isAdminUser = isAuthorizedAdmin(user);
       updateAdminAuthUI(user);
+      if (activeDrawerContext) {
+        openDetailDrawer(activeDrawerContext.showId, activeDrawerContext.season, activeDrawerContext.episode);
+      }
     });
-    
-    // 6. Setup Sync Buttons inside Admin Modal
+
+    // Setup Sync Buttons inside Admin Modal
     const syncBtn = document.getElementById('sync-btn');
-    if (syncBtn) {
-      syncBtn.addEventListener('click', handleSync);
-    }
+    if (syncBtn) syncBtn.addEventListener('click', handleSync);
     const pullSheetBtn = document.getElementById('pull-sheet-btn');
-    if (pullSheetBtn) {
-      pullSheetBtn.addEventListener('click', handlePullFromSheet);
-    }
+    if (pullSheetBtn) pullSheetBtn.addEventListener('click', handlePullFromSheet);
     const clearCacheBtn = document.getElementById('clear-cache-btn');
     if (clearCacheBtn) {
       clearCacheBtn.addEventListener('click', () => {
@@ -496,31 +952,26 @@ async function init() {
     if (addShowNavBtn && addShowModal) {
       addShowNavBtn.addEventListener('click', () => {
         addShowModal.classList.remove('hidden');
-        if (addShowInput) {
-          addShowInput.focus();
-        }
+        if (addShowInput) addShowInput.focus();
       });
     }
-
     if (addShowCloseBtn && addShowModal) {
       addShowCloseBtn.addEventListener('click', () => {
         addShowModal.classList.add('hidden');
       });
     }
-
     if (addShowModal) {
       addShowModal.addEventListener('click', (e) => {
-        if (e.target === addShowModal) {
-          addShowModal.classList.add('hidden');
-        }
+        if (e.target === addShowModal) addShowModal.classList.add('hidden');
       });
     }
 
-    // Global keyboard listener for Escape key to close modals
+    // Global Escape key handler for modals and slide-over drawer
     window.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') {
         if (addShowModal) addShowModal.classList.add('hidden');
         if (adminModal) adminModal.classList.add('hidden');
+        closeDetailDrawer();
       }
     });
 
@@ -529,11 +980,7 @@ async function init() {
       addShowInput.addEventListener('input', (e) => {
         const query = e.target.value.trim();
         if (addShowClearBtn) {
-          if (query.length > 0) {
-            addShowClearBtn.classList.remove('hidden');
-          } else {
-            addShowClearBtn.classList.add('hidden');
-          }
+          addShowClearBtn.classList.toggle('hidden', query.length === 0);
         }
 
         clearTimeout(searchDebounceTimer);
@@ -573,9 +1020,11 @@ async function init() {
         addShowInput.focus();
       });
     }
-    
   } catch (err) {
-    document.getElementById('calendar-container').innerHTML = `<div class="error-state"><h3>Oops!</h3><p>${err.message}</p></div>`;
+    const container = document.getElementById('calendar-container');
+    if (container) {
+      container.innerHTML = `<div class="error-state"><h3>Oops!</h3><p>${escapeHtml(err && err.message ? err.message : 'Unexpected error loading schedule.')}</p></div>`;
+    }
   }
 }
 
@@ -585,14 +1034,34 @@ function updateAdminAuthUI(user) {
   const userPhoto = document.getElementById('admin-user-photo');
   const userName = document.getElementById('admin-user-name');
   const userEmail = document.getElementById('admin-user-email');
+  const verifiedBadge = document.getElementById('admin-verified-badge');
+  const unauthNotice = document.getElementById('admin-unauth-notice');
+  const adminActionsSection = document.getElementById('admin-actions-section');
   const authStatusMsg = document.getElementById('auth-status-msg');
 
   if (user) {
+    const allowed = isAuthorizedAdmin(user);
     if (loggedOutView) loggedOutView.classList.add('hidden');
     if (loggedInView) loggedInView.classList.remove('hidden');
-    if (userPhoto) userPhoto.src = user.photoURL || 'https://via.placeholder.com/42';
-    if (userName) userName.textContent = user.displayName || 'Administrator';
+    if (userPhoto) userPhoto.src = user.photoURL || PLACEHOLDER_AVATAR;
+    if (userName) userName.textContent = user.displayName || (allowed ? 'Administrator' : 'Signed-In User');
     if (userEmail) userEmail.textContent = user.email || '';
+
+    if (verifiedBadge) {
+      if (allowed) {
+        verifiedBadge.textContent = '✓ Verified Admin';
+        verifiedBadge.classList.remove('unverified-badge');
+      } else {
+        verifiedBadge.textContent = '⛔ Read-Only';
+        verifiedBadge.classList.add('unverified-badge');
+      }
+    }
+    if (unauthNotice) {
+      unauthNotice.classList.toggle('hidden', allowed);
+    }
+    if (adminActionsSection) {
+      adminActionsSection.classList.toggle('hidden', !allowed);
+    }
     if (authStatusMsg) {
       authStatusMsg.textContent = '';
       authStatusMsg.className = 'auth-status-msg hidden';
@@ -606,12 +1075,12 @@ function updateAdminAuthUI(user) {
 async function executeTmdbSearch(query) {
   const addShowStatus = document.getElementById('add-show-status');
   const addShowResults = document.getElementById('add-show-results');
-  
+
   try {
     const res = await fetch(`${TMDB_BASE}/search/tv?api_key=${TMDB_KEY}&query=${encodeURIComponent(query)}`);
     const data = await res.json();
     if (addShowStatus) addShowStatus.classList.add('hidden');
-    
+
     if (!data.results || data.results.length === 0) {
       if (addShowResults) {
         addShowResults.innerHTML = `
@@ -626,22 +1095,22 @@ async function executeTmdbSearch(query) {
 
     let html = '';
     data.results.slice(0, 10).forEach(show => {
-      const isAlreadyAdded = globalShowsData.some(s => (s.id && s.id === show.id) || s.name.toLowerCase() === show.name.toLowerCase());
-      const posterUrl = show.poster_path ? `${IMAGE_BASE}${show.poster_path}` : 'https://via.placeholder.com/100x150?text=No+Poster';
+      const isAlreadyAdded = globalShowsData.some(s => (s.id && s.id === show.id) || s.name.toLowerCase() === (show.name || '').toLowerCase());
+      const posterUrl = show.poster_path ? `${IMAGE_BASE}${show.poster_path}` : PLACEHOLDER_POSTER;
       const year = show.first_air_date ? show.first_air_date.split('-')[0] : '';
       const country = show.origin_country && show.origin_country.length > 0 ? show.origin_country.join(', ') : '';
       const rating = show.vote_average ? show.vote_average.toFixed(1) : null;
       const overview = show.overview ? show.overview : 'No description available.';
 
       html += `
-        <div class="search-result-card" data-show-id="${show.id}">
+        <div class="search-result-card" data-show-id="${escapeHtml(show.id)}">
           <img src="${posterUrl}" alt="${escapeHtml(show.name)}" class="search-result-poster" loading="lazy">
           <div class="search-result-info">
             <div class="search-result-header">
-              <h3 class="search-result-title">${escapeHtml(show.name)} ${year ? `<span class="search-result-year">(${year})</span>` : ''}</h3>
+              <h3 class="search-result-title">${escapeHtml(show.name)} ${year ? `<span class="search-result-year">(${escapeHtml(year)})</span>` : ''}</h3>
               <div class="search-result-meta">
-                ${rating ? `<span class="meta-rating">★ ${rating}</span>` : ''}
-                ${country ? `<span class="meta-country">${country}</span>` : ''}
+                ${rating ? `<span class="meta-rating">★ ${escapeHtml(rating)}</span>` : ''}
+                ${country ? `<span class="meta-country">${escapeHtml(country)}</span>` : ''}
               </div>
             </div>
             <p class="search-result-overview">${escapeHtml(overview)}</p>
@@ -657,8 +1126,6 @@ async function executeTmdbSearch(query) {
 
     if (addShowResults) {
       addShowResults.innerHTML = html;
-
-      // Bind click handlers to buttons
       const cards = addShowResults.querySelectorAll('.search-result-card');
       cards.forEach((card, idx) => {
         const showItem = data.results[idx];
@@ -686,10 +1153,9 @@ async function handleAddShow(showItem, btnEl) {
 
   try {
     const cacheKey = `tmdb_cache_${showItem.name}`;
-    const fullShowData = await fetchShowData(showItem.name, cacheKey, showItem.id);
+    const fullShowData = await fetchShowData(showItem.name, cacheKey, showItem.id, 'current');
     if (!fullShowData) throw new Error('Could not retrieve show details from TMDB.');
 
-    // Add to globalWatchList and globalShowsData if not present
     if (!globalWatchList.includes(showItem.name)) {
       globalWatchList.push(showItem.name);
     }
@@ -702,26 +1168,28 @@ async function handleAddShow(showItem, btnEl) {
       globalShowsData.push(fullShowData);
     }
 
-    // Invalidate local watchlist cache
     localStorage.removeItem('tvshows_watchlist_cache');
 
-    // Automatically sync to Brian's Theater Firebase RTDB
-    await syncWatchlistToFirebase().catch(e => {
-      console.warn('Background Firebase RTDB sync notice:', e);
-    });
-
-    // Automatically sync to Google Sheets if user is authenticated
-    if (currentUser) {
+    let cloudSynced = false;
+    if (isAdminUser) {
+      try {
+        await syncWatchlistToFirebase();
+        cloudSynced = true;
+      } catch (e) {
+        showToast(e.message || 'Cloud sync rejected by server.', 'error');
+      }
       syncWatchlistToSheet(false).catch(e => {
         console.warn('Background sheet sync notice:', e);
       });
     }
 
-    // Re-render schedule / active view immediately
     renderView();
 
-    // Show toast notification
-    showToast(`✨ Added "${showItem.name}" to your schedule!`);
+    if (cloudSynced) {
+      showToast(`✨ Added "${showItem.name}" and synced to cloud!`);
+    } else if (!isAdminUser) {
+      showToast(`Added "${showItem.name}" locally. Sign in as admin to sync to cloud.`, 'info');
+    }
 
     if (btnEl) {
       btnEl.textContent = '✓ Added';
@@ -736,15 +1204,46 @@ async function handleAddShow(showItem, btnEl) {
   }
 }
 
+async function handleRemoveShow(showId) {
+  if (!isAdminUser) {
+    showToast('Authorized admin sign-in required to remove shows.', 'error');
+    return;
+  }
+  const idx = globalShowsData.findIndex(s => String(s.id) === String(showId));
+  if (idx < 0) return;
+
+  const target = globalShowsData[idx];
+  if (!window.confirm(`Remove "${target.name}" from your watchlist?`)) return;
+
+  globalShowsData.splice(idx, 1);
+  globalWatchList = globalWatchList.filter(t => t.toLowerCase() !== target.name.toLowerCase());
+  delete sheetCategoryMap[target.name.toLowerCase()];
+  try { localStorage.removeItem(`tmdb_cache_${target.name}`); } catch (e) {}
+  localStorage.removeItem('tvshows_watchlist_cache');
+
+  closeDetailDrawer();
+  renderView();
+
+  try {
+    await syncWatchlistToFirebase();
+    syncWatchlistToSheet(false).catch(() => {});
+    showToast(`Removed "${target.name}" from watchlist.`);
+  } catch (err) {
+    showToast(`Removed locally, but cloud sync failed: ${err.message}`, 'error');
+  }
+}
+
 function showToast(message, type = 'success') {
   const container = document.getElementById('toast-container');
   if (!container) return;
 
+  const safeType = type === 'error' ? 'error' : (type === 'info' ? 'info' : 'success');
+  const icon = safeType === 'error' ? '⚠️' : (safeType === 'info' ? 'ℹ️' : '✨');
   const toast = document.createElement('div');
-  toast.className = `toast-item toast-${type}`;
+  toast.className = `toast-item toast-${safeType}`;
   toast.innerHTML = `
-    <span class="toast-icon">${type === 'error' ? '⚠️' : '✨'}</span>
-    <span class="toast-msg">${message}</span>
+    <span class="toast-icon">${icon}</span>
+    <span class="toast-msg">${escapeHtml(message)}</span>
   `;
 
   container.appendChild(toast);
@@ -756,26 +1255,32 @@ function showToast(message, type = 'success') {
   }, 3500);
 }
 
-function escapeHtml(str) {
-  if (!str) return '';
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
-
 async function syncWatchlistToFirebase() {
-  let current = [];
-  let hiatus = [];
-  let cancelled = [];
+  if (!isAuthorizedAdmin(currentUser)) {
+    throw new Error('Authorized admin sign-in required for cloud writes.');
+  }
+
+  const idToken = await getAdminIdToken();
+  if (!idToken) {
+    throw new Error('Could not verify Firebase admin session. Please sign in again.');
+  }
+
+  const current = [];
+  const hiatus = [];
+  const cancelled = [];
 
   globalShowsData.forEach(show => {
-    let cat = sheetCategoryMap[show.name.toLowerCase()] || show.sheetCategory;
+    const cat = sheetCategoryMap[show.name.toLowerCase()] || show.sheetCategory;
     const smart = getSmartStatus(show);
 
-    if (cat === 'cancelled' || smart.type === 'ended') {
-      cancelled.push(show.name);
-    } else if (cat === 'hiatus' || smart.type === 'hiatus' || smart.type === 'awaiting-renewal' || (!show.next_episode_to_air || !show.next_episode_to_air.air_date)) {
-      hiatus.push(show.name);
-    } else {
+    if (smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season') {
       current.push(show.name);
+    } else if (cat === 'cancelled' || smart.type === 'ended') {
+      cancelled.push(show.name);
+    } else if (cat === 'current') {
+      current.push(show.name);
+    } else {
+      hiatus.push(show.name);
     }
   });
 
@@ -786,17 +1291,21 @@ async function syncWatchlistToFirebase() {
     updatedAt: Date.now()
   };
 
-  const response = await fetch(FIREBASE_WATCHLIST_URL, {
+  const authedUrl = `${FIREBASE_WATCHLIST_URL}?auth=${encodeURIComponent(idToken)}`;
+  const response = await fetch(authedUrl, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json; charset=utf-8' },
     body: JSON.stringify(payload)
   });
 
+  if (response.status === 401 || response.status === 403) {
+    throw new Error('Cloud write rejected (HTTP ' + response.status + ': unauthorized or read-only RTDB rules).');
+  }
   if (!response.ok) {
-    throw new Error(`Firebase RTDB sync failed: ${response.status}`);
+    throw new Error(`Firebase RTDB sync failed (HTTP ${response.status}).`);
   }
 
-  localStorage.setItem('tvshows_watchlist_cache', JSON.stringify({
+  safeLocalStorageSet('tvshows_watchlist_cache', JSON.stringify({
     timestamp: Date.now(),
     source: 'firebase',
     data: payload
@@ -806,6 +1315,17 @@ async function syncWatchlistToFirebase() {
 }
 
 async function handlePullFromSheet() {
+  if (!isAuthorizedAdmin(currentUser)) {
+    showToast('Authorized admin sign-in required to pull & overwrite cloud watchlist.', 'error');
+    return;
+  }
+
+  const idToken = await getAdminIdToken();
+  if (!idToken) {
+    showToast('Unable to obtain Firebase ID token. Please sign in again.', 'error');
+    return;
+  }
+
   const btn = document.getElementById('pull-sheet-btn');
   if (btn) {
     btn.classList.add('loading');
@@ -817,7 +1337,9 @@ async function handlePullFromSheet() {
     const json = await res.json();
     if (json.error) throw new Error(json.error);
 
-    const current = [], hiatus = [], cancelled = [];
+    const current = [];
+    const hiatus = [];
+    const cancelled = [];
     if (json.data && json.data.length > 0 && json.data[0][0] === "Current") {
       for (let i = 1; i < json.data.length; i++) {
         const row = json.data[i];
@@ -828,12 +1350,16 @@ async function handlePullFromSheet() {
     }
 
     const payload = { current, hiatus, cancelled, updatedAt: Date.now() };
-    const putRes = await fetch(FIREBASE_WATCHLIST_URL, {
+    const authedUrl = `${FIREBASE_WATCHLIST_URL}?auth=${encodeURIComponent(idToken)}`;
+    const putRes = await fetch(authedUrl, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json; charset=utf-8' },
       body: JSON.stringify(payload)
     });
-    if (!putRes.ok) throw new Error(`Firebase update failed: ${putRes.status}`);
+    if (putRes.status === 401 || putRes.status === 403) {
+      throw new Error(`Firebase write rejected (HTTP ${putRes.status}).`);
+    }
+    if (!putRes.ok) throw new Error(`Firebase update failed (HTTP ${putRes.status}).`);
 
     localStorage.removeItem('tvshows_watchlist_cache');
     showToast("✨ Successfully updated watchlist from Google Sheet!");
@@ -859,49 +1385,57 @@ async function handlePullFromSheet() {
 }
 
 async function handleSync() {
-  if (!currentUser) {
-    alert("Admin authentication required. Please sign in with Google first.");
+  if (!isAuthorizedAdmin(currentUser)) {
+    showToast("Authorized admin Google sign-in required.", 'error');
     return;
   }
   await syncWatchlistToSheet(true);
 }
 
 async function syncWatchlistToSheet(showButtonFeedback = true) {
+  if (!isAuthorizedAdmin(currentUser)) {
+    if (showButtonFeedback) showToast("Authorized admin sign-in required.", 'error');
+    return false;
+  }
+
+  const idToken = await getAdminIdToken();
+  if (!idToken) {
+    if (showButtonFeedback) showToast("Unable to verify admin ID token. Sign in again.", 'error');
+    return false;
+  }
+
   const btn = document.getElementById('sync-btn');
   if (showButtonFeedback && btn) {
     btn.classList.add('loading');
     btn.innerHTML = `<span class="sync-icon">⟳</span> Organizing...`;
   }
-  
-  try {
-    // 1. Sync directly to Brian's Theater Cloud Firebase RTDB
-    await syncWatchlistToFirebase().catch(e => {
-      console.warn("Background Firebase RTDB sync notice:", e);
-    });
 
-    let current = [];
-    let hiatus = [];
-    let cancelled = [];
-    
+  try {
+    // 1. Sync to Firebase RTDB with ID token
+    await syncWatchlistToFirebase();
+
+    const current = [];
+    const hiatus = [];
+    const cancelled = [];
+
     globalShowsData.forEach(show => {
-      let cat = sheetCategoryMap[show.name.toLowerCase()] || show.sheetCategory;
+      const cat = sheetCategoryMap[show.name.toLowerCase()] || show.sheetCategory;
       const smart = getSmartStatus(show);
-      
-      if (cat === 'cancelled' || smart.type === 'ended') {
+
+      if (smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season') {
+        current.push(show.name);
+      } else if (cat === 'cancelled' || smart.type === 'ended') {
         cancelled.push(show.name);
+      } else if (cat === 'current') {
+        current.push(show.name);
       } else {
-        if (show.next_episode_to_air && show.next_episode_to_air.air_date) {
-          current.push(show.name);
-        } else {
-          hiatus.push(show.name);
-        }
+        hiatus.push(show.name);
       }
     });
-    
-    // Pad arrays so they are the same length for Google Sheets
-    let maxLen = Math.max(current.length, hiatus.length, cancelled.length);
-    let rows = [["Current", "Hiatus", "Cancelled / Ended"]];
-    
+
+    const maxLen = Math.max(current.length, hiatus.length, cancelled.length);
+    const rows = [["Current", "Hiatus", "Cancelled / Ended"]];
+
     for (let i = 0; i < maxLen; i++) {
       rows.push([
         current[i] || "",
@@ -909,51 +1443,55 @@ async function syncWatchlistToSheet(showButtonFeedback = true) {
         cancelled[i] || ""
       ]);
     }
-    
-    // POST to Google Sheets
+
+    // Send ID token cleanly inside POST body (GAS no-cors strips custom Authorization headers)
     await fetch(SHEET_URL, {
       method: 'POST',
-      mode: 'no-cors', // REQUIRED for Google Apps Script POST from a browser
-      headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ data: rows })
+      mode: 'no-cors',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        idToken,
+        adminEmail: currentUser.email,
+        data: rows
+      })
     });
-    
-    // Invalidate local watchlist cache so subsequent reloads pull fresh data
+
     localStorage.removeItem('tvshows_watchlist_cache');
-    
+
     if (showButtonFeedback && btn) {
-      btn.innerHTML = `<span>✓</span> Cloud & Sheet Synced!`;
+      btn.innerHTML = `<span>✓</span> Cloud &amp; Sheet Synced!`;
+      showToast('✨ Cloud watchlist and Google Sheet synced!');
       setTimeout(() => {
         btn.classList.remove('loading');
-        btn.innerHTML = `<span class="sync-icon">⟳</span> Sync & Organize Spreadsheet`;
+        btn.innerHTML = `<span class="sync-icon">⟳</span> Sync &amp; Organize Spreadsheet`;
       }, 3000);
     }
     return true;
   } catch (err) {
-    if (showButtonFeedback && btn) {
-      alert("Failed to organize: " + err.message);
-      btn.classList.remove('loading');
-      btn.innerHTML = `<span class="sync-icon">⟳</span> Sync & Organize Spreadsheet`;
+    if (showButtonFeedback) {
+      showToast(`Sync failed: ${err.message}`, 'error');
+      if (btn) {
+        btn.classList.remove('loading');
+        btn.innerHTML = `<span class="sync-icon">⟳</span> Sync &amp; Organize Spreadsheet`;
+      }
     }
     throw err;
   }
 }
 
-async function fetchShowData(query, cacheKey, explicitId = null) {
+async function fetchShowData(query, cacheKey, explicitId = null, sheetCategory = 'current') {
   try {
     let showId = explicitId;
-    
+
     if (!showId) {
-      // Search for the show
       const searchRes = await fetch(`${TMDB_BASE}/search/tv?api_key=${TMDB_KEY}&query=${encodeURIComponent(query)}`);
+      if (!searchRes.ok) return null;
       const searchData = await searchRes.json();
-      
+
       if (!searchData.results || searchData.results.length === 0) return null;
-      
-      // Prioritize US versions of shows (like LEGO Masters US vs AU)
+
       let bestMatch = searchData.results[0];
       const usMatch = searchData.results.find(r => r.origin_country && r.origin_country.includes('US'));
-      
       if (usMatch) {
         if (usMatch.name.toLowerCase() === query.toLowerCase() || usMatch.name.toLowerCase() === bestMatch.name.toLowerCase()) {
           bestMatch = usMatch;
@@ -961,134 +1499,118 @@ async function fetchShowData(query, cacheKey, explicitId = null) {
       }
       showId = bestMatch.id;
     }
-    
-    // Fetch detailed show data with external_ids for exact TVmaze matching
+
     const detailRes = await fetch(`${TMDB_BASE}/tv/${showId}?api_key=${TMDB_KEY}&append_to_response=external_ids`);
+    if (!detailRes.ok) return null;
     const showData = await detailRes.json();
-    
-    // Fetch current and upcoming season episodes to support multi-week & monthly schedules
-    const seasonsToFetch = new Set();
-    if (showData.next_episode_to_air && showData.next_episode_to_air.season_number) {
-      seasonsToFetch.add(showData.next_episode_to_air.season_number);
-    }
-    if (showData.last_episode_to_air && showData.last_episode_to_air.season_number) {
-      seasonsToFetch.add(showData.last_episode_to_air.season_number);
-    }
-    if (Array.isArray(showData.seasons) && showData.seasons.length > 0) {
-      const regSeasons = showData.seasons.filter(s => s.season_number > 0);
-      if (regSeasons.length > 0) {
-        seasonsToFetch.add(regSeasons[regSeasons.length - 1].season_number);
-      }
-      // Look for any upcoming season premiering within the next 90 days
-      const now = new Date();
-      showData.seasons.forEach(s => {
-        if (s.season_number > 0 && s.air_date) {
-          const sDate = new Date(s.air_date + 'T00:00:00');
-          const diffDays = (sDate - now) / (1000 * 60 * 60 * 24);
-          if (diffDays >= -14 && diffDays <= 90) {
-            seasonsToFetch.add(s.season_number);
-          }
-        }
-      });
-    }
-    
+
+    const rawStatus = (showData.status || '').toLowerCase();
+    const isEndedOrArchived = sheetCategory === 'cancelled' || rawStatus === 'ended' || rawStatus === 'canceled';
+
     showData.current_season_episodes = [];
-    for (const seasonNum of seasonsToFetch) {
-      try {
-        const seasonRes = await fetch(`${TMDB_BASE}/tv/${showId}/season/${seasonNum}?api_key=${TMDB_KEY}`);
-        if (seasonRes.ok) {
-          const seasonData = await seasonRes.json();
-          if (Array.isArray(seasonData.episodes)) {
-            seasonData.episodes.forEach(ep => {
-              if (!showData.current_season_episodes.some(e => e.id === ep.id)) {
-                showData.current_season_episodes.push(ep);
-              }
-            });
-          }
+
+    // Skip expensive season & TVmaze calls completely for ended/archived shows!
+    if (!isEndedOrArchived) {
+      const seasonsToFetch = new Set();
+      if (showData.next_episode_to_air && showData.next_episode_to_air.season_number) {
+        seasonsToFetch.add(showData.next_episode_to_air.season_number);
+      }
+      if (showData.last_episode_to_air && showData.last_episode_to_air.season_number) {
+        seasonsToFetch.add(showData.last_episode_to_air.season_number);
+      }
+      if (Array.isArray(showData.seasons) && showData.seasons.length > 0) {
+        const regSeasons = showData.seasons.filter(s => s.season_number > 0);
+        if (regSeasons.length > 0) {
+          seasonsToFetch.add(regSeasons[regSeasons.length - 1].season_number);
         }
-      } catch (seasonErr) {
-        // Fallback gracefully without throwing
+        const todayMidnight = getLocalMidnight();
+        showData.seasons.forEach(s => {
+          if (s.season_number > 0 && s.air_date) {
+            const sDate = parseAirDateLocal(s.air_date);
+            if (sDate) {
+              const diffDays = Math.round((sDate - todayMidnight) / (1000 * 60 * 60 * 24));
+              if (diffDays >= -14 && diffDays <= 90) {
+                seasonsToFetch.add(s.season_number);
+              }
+            }
+          }
+        });
       }
-    }
-    
-    // Fetch TVmaze verification + episode schedule data (secondary authority)
-    try {
-      const tvmData = await fetchTVmazeShowData(query, showData.external_ids);
-      if (tvmData) {
-        mergeTVmazeData(showData, tvmData);
+
+      for (const seasonNum of seasonsToFetch) {
+        try {
+          const seasonRes = await fetch(`${TMDB_BASE}/tv/${showId}/season/${seasonNum}?api_key=${TMDB_KEY}`);
+          if (seasonRes.ok) {
+            const seasonData = await seasonRes.json();
+            if (Array.isArray(seasonData.episodes)) {
+              seasonData.episodes.forEach(ep => {
+                if (!showData.current_season_episodes.some(e => e.id === ep.id)) {
+                  showData.current_season_episodes.push(ep);
+                }
+              });
+            }
+          }
+        } catch (seasonErr) {
+          // Graceful fallback
+        }
       }
-    } catch (tvmErr) {
-      // Non-blocking TVmaze enhancement
+
+      // Throttled TVmaze enrichment ONLY for active / non-ended shows
+      try {
+        const tvmData = await fetchTVmazeShowData(query, showData.external_ids);
+        if (tvmData) {
+          mergeTVmazeData(showData, tvmData);
+        }
+      } catch (tvmErr) {
+        // Non-blocking TVmaze enhancement
+      }
     }
 
-    // Save to Cache (v1.8 includes merged TVmaze episodes)
-    localStorage.setItem(cacheKey, JSON.stringify({
-      cacheVersion: '1.8',
-      timestamp: Date.now(),
-      data: showData
+    const slimmed = slimShowData(showData, isEndedOrArchived);
+
+    // Save slimmed show (~90% smaller) with automatic LRU eviction on QuotaExceededError
+    safeLocalStorageSet(cacheKey, JSON.stringify({
+      cacheVersion: CACHE_VERSION,
+      cachedAt: slimmed.cachedAt,
+      data: slimmed
     }));
-    
-    return showData;
+
+    return slimmed;
   } catch (e) {
     return null;
   }
 }
 
 /**
- * Fetches TVmaze show metadata and recent/upcoming episodes using exact TVDB/IMDb IDs
- * when available, falling back to title search.
+ * Fetches TVmaze show metadata & recent/upcoming episodes via shared rate-limited queue.
  */
 async function fetchTVmazeShowData(query, externalIds) {
-  const tvmCacheKey = `tvmaze_v2_cache_${query.toLowerCase()}`;
-  const cachedTvm = localStorage.getItem(tvmCacheKey);
-  if (cachedTvm) {
-    try {
-      const parsedTvm = JSON.parse(cachedTvm);
-      if (Date.now() - parsedTvm.timestamp < 24 * 60 * 60 * 1000 && parsedTvm.data) {
-        return parsedTvm.data;
-      }
-    } catch (e) {}
-  }
-
-  // Small delay to prevent socket resets on bulk uncached cold starts
-  await new Promise(r => setTimeout(r, 60));
-
   let tvmJson = null;
+
   if (externalIds && externalIds.tvdb_id) {
-    const lookupRes = await fetch(`${TVMAZE_BASE}/lookup/shows?thetvdb=${externalIds.tvdb_id}`).catch(() => null);
-    if (lookupRes && lookupRes.ok) {
-      const matched = await lookupRes.json();
-      if (matched && matched.id) {
-        const fullRes = await fetch(`${TVMAZE_BASE}/shows/${matched.id}?embed[]=nextepisode&embed[]=episodes`).catch(() => null);
-        if (fullRes && fullRes.ok) tvmJson = await fullRes.json();
-      }
+    const matched = await fetchTVmazeJson(`${TVMAZE_BASE}/lookup/shows?thetvdb=${encodeURIComponent(externalIds.tvdb_id)}`);
+    if (matched && matched.id) {
+      tvmJson = await fetchTVmazeJson(`${TVMAZE_BASE}/shows/${matched.id}?embed[]=nextepisode&embed[]=episodes`);
     }
   }
 
   if (!tvmJson && externalIds && externalIds.imdb_id) {
-    const lookupRes = await fetch(`${TVMAZE_BASE}/lookup/shows?imdb=${externalIds.imdb_id}`).catch(() => null);
-    if (lookupRes && lookupRes.ok) {
-      const matched = await lookupRes.json();
-      if (matched && matched.id) {
-        const fullRes = await fetch(`${TVMAZE_BASE}/shows/${matched.id}?embed[]=nextepisode&embed[]=episodes`).catch(() => null);
-        if (fullRes && fullRes.ok) tvmJson = await fullRes.json();
-      }
+    const matched = await fetchTVmazeJson(`${TVMAZE_BASE}/lookup/shows?imdb=${encodeURIComponent(externalIds.imdb_id)}`);
+    if (matched && matched.id) {
+      tvmJson = await fetchTVmazeJson(`${TVMAZE_BASE}/shows/${matched.id}?embed[]=nextepisode&embed[]=episodes`);
     }
   }
 
   if (!tvmJson) {
-    const searchRes = await fetch(`${TVMAZE_BASE}/singlesearch/shows?q=${encodeURIComponent(query)}&embed[]=nextepisode&embed[]=episodes`).catch(() => null);
-    if (searchRes && searchRes.ok) {
-      tvmJson = await searchRes.json();
-    }
+    tvmJson = await fetchTVmazeJson(`${TVMAZE_BASE}/singlesearch/shows?q=${encodeURIComponent(query)}&embed[]=nextepisode&embed[]=episodes`);
   }
 
   if (!tvmJson) return null;
 
-  // Keep only episodes from the last 45 days onward to stay well within localStorage quota
-  const cutoffDate = new Date();
+  const cutoffDate = getLocalMidnight();
   cutoffDate.setDate(cutoffDate.getDate() - 45);
-  const cutoffStr = cutoffDate.toISOString().slice(0, 10);
+  const cutoffStr = getLocalDateStr(cutoffDate);
+  const todayStr = getLocalDateStr();
 
   const allEps = (tvmJson._embedded && Array.isArray(tvmJson._embedded.episodes)) ? tvmJson._embedded.episodes : [];
   const recentOrFutureEps = allEps
@@ -1098,50 +1620,41 @@ async function fetchTVmazeShowData(query, externalIds) {
       season: ep.season,
       number: ep.number,
       name: ep.name,
-      airdate: ep.airdate
+      airdate: ep.airdate,
+      runtime: ep.runtime || null
     }));
 
   const nextEpRaw = tvmJson._embedded && tvmJson._embedded.nextepisode ? tvmJson._embedded.nextepisode : null;
-  const pastEps = allEps.filter(ep => ep.airdate && ep.airdate <= new Date().toISOString().slice(0, 10));
+  const pastEps = allEps.filter(ep => ep.airdate && ep.airdate <= todayStr);
   const lastEpRaw = pastEps.length > 0 ? pastEps[pastEps.length - 1] : null;
+  const networkName = (tvmJson.network && tvmJson.network.name) || (tvmJson.webChannel && tvmJson.webChannel.name) || '';
 
-  const tvmData = {
+  return {
     id: tvmJson.id,
     name: tvmJson.name,
-    status: tvmJson.status, // 'Running', 'To Be Determined', 'Ended'
+    status: tvmJson.status,
     ended: tvmJson.ended,
-    premiered: tvmJson.premiered,
+    network: networkName,
     nextEpisode: nextEpRaw && nextEpRaw.airdate ? {
       id: nextEpRaw.id,
       season: nextEpRaw.season,
       number: nextEpRaw.number,
       name: nextEpRaw.name,
-      airdate: nextEpRaw.airdate
+      airdate: nextEpRaw.airdate,
+      runtime: nextEpRaw.runtime || null
     } : null,
     lastEpisode: lastEpRaw && lastEpRaw.airdate ? {
       id: lastEpRaw.id,
       season: lastEpRaw.season,
       number: lastEpRaw.number,
       name: lastEpRaw.name,
-      airdate: lastEpRaw.airdate
+      airdate: lastEpRaw.airdate,
+      runtime: lastEpRaw.runtime || null
     } : null,
     episodes: recentOrFutureEps
   };
-
-  try {
-    localStorage.setItem(tvmCacheKey, JSON.stringify({
-      timestamp: Date.now(),
-      data: tvmData
-    }));
-  } catch (e) {}
-
-  return tvmData;
 }
 
-/**
- * Merges TVmaze upcoming episodes and nextepisode into TMDB showData
- * whenever TMDB is missing or lagging on newly revived/announced seasons.
- */
 function mergeTVmazeData(showData, tvmData) {
   showData.tvmaze = tvmData;
   if (!Array.isArray(showData.current_season_episodes)) {
@@ -1155,7 +1668,8 @@ function mergeTVmazeData(showData, tvmData) {
         season_number: tvmData.nextEpisode.season,
         episode_number: tvmData.nextEpisode.number,
         name: tvmData.nextEpisode.name || 'TBA',
-        air_date: tvmData.nextEpisode.airdate
+        air_date: tvmData.nextEpisode.airdate,
+        runtime: tvmData.nextEpisode.runtime || null
       };
     }
   }
@@ -1167,7 +1681,8 @@ function mergeTVmazeData(showData, tvmData) {
         season_number: tvmData.lastEpisode.season,
         episode_number: tvmData.lastEpisode.number,
         name: tvmData.lastEpisode.name || 'TBA',
-        air_date: tvmData.lastEpisode.airdate
+        air_date: tvmData.lastEpisode.airdate,
+        runtime: tvmData.lastEpisode.runtime || null
       };
     }
   }
@@ -1184,6 +1699,7 @@ function mergeTVmazeData(showData, tvmData) {
           episode_number: ep.number,
           name: ep.name || 'TBA',
           air_date: ep.airdate,
+          runtime: ep.runtime || null,
           episode_type: ep.number === 1 ? 'premiere' : 'standard'
         });
       }
@@ -1192,56 +1708,124 @@ function mergeTVmazeData(showData, tvmData) {
 }
 
 function renderLoading(message) {
-  document.getElementById('calendar-container').innerHTML = `
-    <div class="loading-state">
+  const container = document.getElementById('calendar-container');
+  if (!container) return;
+  container.innerHTML = `
+    <div id="loading" class="loading-state">
       <div class="spinner"></div>
-      <p>${message}</p>
+      <p>${escapeHtml(message)}</p>
     </div>
   `;
 }
 
+// Single Source of Truth for Disjoint Category Partition (Current + Hiatus + Archive === Total Shows)
+function getShowsForTab(tabName, applySearch = false) {
+  let list = [];
+  if (tabName === 'current') {
+    list = globalShowsData.filter(s => {
+      const smart = getSmartStatus(s);
+      if (s.sheetCategory === 'current') return smart.type !== 'ended';
+      return smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season';
+    });
+  } else if (tabName === 'hiatus') {
+    list = globalShowsData.filter(s => {
+      const smart = getSmartStatus(s);
+      if (s.sheetCategory === 'cancelled') return false;
+      if (s.sheetCategory === 'current') return false;
+      if (smart.type === 'ended') return false;
+      if (smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season') return false;
+      return true;
+    });
+  } else if (tabName === 'cancelled') {
+    list = globalShowsData.filter(s => {
+      const smart = getSmartStatus(s);
+      if (smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season') return false;
+      return s.sheetCategory === 'cancelled' || smart.type === 'ended';
+    });
+  }
+
+  if (applySearch && searchQuery) {
+    list = list.filter(s => (s.name || '').toLowerCase().includes(searchQuery));
+  }
+  return list;
+}
+
+function countThisWeekEpisodes() {
+  const today = new Date();
+  const currentDay = today.getDay();
+  const diffToMonday = today.getDate() - currentDay + (currentDay === 0 ? -6 : 1);
+  const startOfWeek = new Date(today.getFullYear(), today.getMonth(), diffToMonday, 0, 0, 0, 0);
+  const endOfWeek = new Date(startOfWeek);
+  endOfWeek.setDate(startOfWeek.getDate() + 6);
+  endOfWeek.setHours(23, 59, 59, 999);
+
+  let count = 0;
+  globalShowsData.forEach(show => {
+    const smart = getSmartStatus(show);
+    if (smart.type === 'ended') return;
+    count += getShowEpisodesInRange(show, startOfWeek, endOfWeek).length;
+  });
+  return count;
+}
+
+function updateTabCountBadges(explicitScheduleCount = null) {
+  const counts = {
+    schedule: explicitScheduleCount !== null ? explicitScheduleCount : countThisWeekEpisodes(),
+    current: getShowsForTab('current', false).length,
+    hiatus: getShowsForTab('hiatus', false).length,
+    cancelled: getShowsForTab('cancelled', false).length
+  };
+
+  Object.entries(counts).forEach(([tab, num]) => {
+    document.querySelectorAll(`[data-count-tab="${tab}"]`).forEach(badge => {
+      badge.textContent = String(num);
+    });
+  });
+}
+
 function renderView() {
   const container = document.getElementById('calendar-container');
+  if (!container) return;
   container.innerHTML = '';
-  
+
   const sortContainer = document.getElementById('sort-container');
   const scheduleControls = document.getElementById('schedule-controls');
   const categoryInfo = document.getElementById('category-info');
-  
+
   if (currentTab === 'schedule') {
     if (sortContainer) sortContainer.classList.add('hidden');
     if (categoryInfo) categoryInfo.classList.add('hidden');
     if (scheduleControls) scheduleControls.classList.remove('hidden');
-    renderCalendarView(container);
+    const epCount = renderCalendarView(container);
+    updateTabCountBadges(epCount);
   } else {
     if (sortContainer) sortContainer.classList.remove('hidden');
     if (categoryInfo) categoryInfo.classList.remove('hidden');
     if (scheduleControls) scheduleControls.classList.add('hidden');
     renderGridView(container);
+    updateTabCountBadges(null);
   }
 }
 
-// Smart Status Engine: combines TMDB and TVmaze for dual-source dynamic intelligence
+// Smart Status Engine using Local Timezone Dates
 function getSmartStatus(show) {
   const rawStatus = (show.status || '').toLowerCase();
   const tvmStatus = show.tvmaze && show.tvmaze.status ? show.tvmaze.status.toLowerCase() : '';
-  const now = new Date();
-  const todayStr = now.toISOString().slice(0, 10);
+  const todayMidnight = getLocalMidnight();
+  const todayStr = getLocalDateStr(todayMidnight);
 
-  // Check last episode date
   let lastDate = null;
   if (show.last_episode_to_air && show.last_episode_to_air.air_date) {
-    lastDate = new Date(show.last_episode_to_air.air_date + 'T00:00:00');
+    lastDate = parseAirDateLocal(show.last_episode_to_air.air_date);
   }
 
-  // 1. Dual-Source Protection: If TVmaze confirms 'Running' OR an upcoming episode exists, override TMDB "Ended"/"Canceled"
+  // 1. Dual-Source Protection
   const hasUpcomingEp = (show.next_episode_to_air && show.next_episode_to_air.air_date && show.next_episode_to_air.air_date >= todayStr) ||
     (Array.isArray(show.current_season_episodes) && show.current_season_episodes.some(e => e.air_date && e.air_date >= todayStr));
   const isProtectedRunning = (tvmStatus === 'running' || hasUpcomingEp) && (rawStatus === 'ended' || rawStatus === 'canceled');
 
-  // 2. Officially Canceled or Ended (unless protected by TVmaze)
+  // 2. Officially Canceled or Ended
   if (!isProtectedRunning && (rawStatus === 'canceled' || rawStatus === 'ended' || tvmStatus === 'ended')) {
-    // If TVmaze says ended or TMDB says ended, check how long ago
     const endYear = show.last_air_date ? show.last_air_date.slice(0, 4) : (show.tvmaze && show.tvmaze.ended ? show.tvmaze.ended.slice(0, 4) : '');
     return {
       type: 'ended',
@@ -1255,24 +1839,23 @@ function getSmartStatus(show) {
   let nextDate = null;
   let nextEp = show.next_episode_to_air;
   if (nextEp && nextEp.air_date) {
-    nextDate = new Date(nextEp.air_date + 'T00:00:00');
+    nextDate = parseAirDateLocal(nextEp.air_date);
   } else if (Array.isArray(show.current_season_episodes)) {
     const upcoming = show.current_season_episodes
       .filter(e => e.air_date && e.air_date >= todayStr)
       .sort((a, b) => a.air_date.localeCompare(b.air_date));
     if (upcoming.length > 0) {
-      nextDate = new Date(upcoming[0].air_date + 'T00:00:00');
+      nextDate = parseAirDateLocal(upcoming[0].air_date);
       nextEp = upcoming[0];
     }
   }
 
-  // Also check if any upcoming season has an announced future air date
   if (!nextDate && Array.isArray(show.seasons)) {
     const upcomingSeasons = show.seasons
       .filter(s => s.season_number > 0 && s.air_date && s.air_date >= todayStr)
       .sort((a, b) => a.air_date.localeCompare(b.air_date));
     if (upcomingSeasons.length > 0) {
-      nextDate = new Date(upcomingSeasons[0].air_date + 'T00:00:00');
+      nextDate = parseAirDateLocal(upcomingSeasons[0].air_date);
       nextEp = {
         season_number: upcomingSeasons[0].season_number,
         episode_number: 1,
@@ -1282,9 +1865,9 @@ function getSmartStatus(show) {
     }
   }
 
-  // 3. Airing Now / New Episode (Upcoming in next 7 days, OR aired today/yesterday)
+  // 3. Airing Now / Returns Soon
   if (nextDate) {
-    const diffDays = Math.round((nextDate - now) / (1000 * 60 * 60 * 24));
+    const diffDays = Math.round((nextDate - todayMidnight) / (1000 * 60 * 60 * 24));
     if (diffDays >= -1 && diffDays <= 7) {
       let detailMsg = 'Current season in progress';
       if (diffDays === 0) detailMsg = 'New Episode Today';
@@ -1299,21 +1882,21 @@ function getSmartStatus(show) {
       };
     } else if (diffDays > 7 && diffDays <= 90) {
       const monthDay = nextDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-      const label = nextEp && nextEp.episode_number === 1 
+      const label = nextEp && nextEp.episode_number === 1
         ? `S${nextEp.season_number} Premiere ${monthDay}`
         : `Returns ${monthDay}`;
       return {
         type: 'returns-soon',
-        label: label,
+        label,
         badgeClass: 'badge-status-returns-soon',
         detail: `Air date: ${monthDay}`
       };
     }
   }
 
-  // 4. Aired within the last 7 days (even if next date is pending publication on TMDB)
+  // 4. Aired within last 7 days
   if (lastDate) {
-    const daysSince = Math.round((now - lastDate) / (1000 * 60 * 60 * 24));
+    const daysSince = Math.round((todayMidnight - lastDate) / (1000 * 60 * 60 * 24));
     if (daysSince >= 0 && daysSince <= 7) {
       return {
         type: 'airing',
@@ -1324,12 +1907,12 @@ function getSmartStatus(show) {
     }
   }
 
-  // 5. In-Season Premiere (Season premiered within last 45 days, e.g. Episode 1-4 aired recently)
+  // 5. In-Season Premiere (within last 45 days, Ep 1-4)
   if (lastDate && (rawStatus === 'returning series' || isProtectedRunning)) {
-    const daysSince = Math.round((now - lastDate) / (1000 * 60 * 60 * 24));
+    const daysSince = Math.round((todayMidnight - lastDate) / (1000 * 60 * 60 * 24));
     const lastEpNum = (show.last_episode_to_air && show.last_episode_to_air.episode_number) || 1;
     const lastSeasonNum = (show.last_episode_to_air && show.last_episode_to_air.season_number) || 1;
-    
+
     if (daysSince <= 45 && lastEpNum <= 4) {
       return {
         type: 'active-season',
@@ -1350,11 +1933,10 @@ function getSmartStatus(show) {
     };
   }
 
-  // 7. Active Season for User's Current Shows (Never false "Season ended")
-  const isUserCurrent = show.sheetCategory === 'current';
-  if (isUserCurrent) {
+  // 7. User's Current Shows
+  if (show.sheetCategory === 'current') {
     if (lastDate) {
-      const daysSince = Math.round((now - lastDate) / (1000 * 60 * 60 * 24));
+      const daysSince = Math.round((todayMidnight - lastDate) / (1000 * 60 * 60 * 24));
       if (daysSince <= 60) {
         return {
           type: 'active-season',
@@ -1372,10 +1954,9 @@ function getSmartStatus(show) {
     };
   }
 
-  // 8. 2-Year Inactivity Expiration (Dormant >2 years / 730 days without future air dates)
-  // Protects users from zombie shows that never receive official cancellation press releases
+  // 8. 2-Year Inactivity Expiration
   if (!isProtectedRunning && lastDate && !nextDate) {
-    const daysSince = Math.round((now - lastDate) / (1000 * 60 * 60 * 24));
+    const daysSince = Math.round((todayMidnight - lastDate) / (1000 * 60 * 60 * 24));
     if (daysSince > 730) {
       const endYear = show.last_air_date ? show.last_air_date.slice(0, 4) : lastDate.getFullYear();
       return {
@@ -1387,10 +1968,10 @@ function getSmartStatus(show) {
     }
   }
 
-  // 9. TVmaze "To Be Determined" (Season ended, awaiting renewal decision from network within 2 years)
+  // 9. TVmaze "To Be Determined"
   if (tvmStatus === 'to be determined') {
-    const lastSeason = show.last_episode_to_air && show.last_episode_to_air.season_number 
-      ? `Season ${show.last_episode_to_air.season_number}` 
+    const lastSeason = show.last_episode_to_air && show.last_episode_to_air.season_number
+      ? `Season ${show.last_episode_to_air.season_number}`
       : (show.number_of_seasons ? `Season ${show.number_of_seasons}` : 'Season');
     return {
       type: 'awaiting-renewal',
@@ -1400,9 +1981,9 @@ function getSmartStatus(show) {
     };
   }
 
-  // 10. Default: On Hiatus (Between Seasons)
-  const lastSeason = show.last_episode_to_air && show.last_episode_to_air.season_number 
-    ? `Season ${show.last_episode_to_air.season_number}` 
+  // 10. Default: On Hiatus
+  const lastSeason = show.last_episode_to_air && show.last_episode_to_air.season_number
+    ? `Season ${show.last_episode_to_air.season_number}`
     : (show.number_of_seasons ? `Season ${show.number_of_seasons}` : 'Season');
   return {
     type: 'hiatus',
@@ -1413,81 +1994,52 @@ function getSmartStatus(show) {
 }
 
 function renderGridView(container) {
-  let filteredShows = [];
-  
-  if (currentTab === 'current') {
-    filteredShows = globalShowsData.filter(s => {
-      const smart = getSmartStatus(s);
-      // All user current shows stay in Current unless concluded/ended
-      if (s.sheetCategory === 'current') return smart.type !== 'ended';
-      return smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season';
-    });
-  } else if (currentTab === 'hiatus') {
-    filteredShows = globalShowsData.filter(s => {
-      const smart = getSmartStatus(s);
-      if (s.sheetCategory === 'cancelled') return false;
-      // Current shows should NEVER be demoted into Hiatus tab
-      if (s.sheetCategory === 'current') return false;
-      if (smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season') return false;
-      return true;
-    });
-  } else if (currentTab === 'cancelled') {
-    filteredShows = globalShowsData.filter(s => {
-      const smart = getSmartStatus(s);
-      // Auto-Revival: never trap a revived/airing show in Archive even if old watchlist said cancelled
-      if (smart.type === 'airing' || smart.type === 'returns-soon' || smart.type === 'active-season') return false;
-      return s.sheetCategory === 'cancelled' || smart.type === 'ended';
-    });
-  }
-  
-  // Apply Search
-  if (searchQuery) {
-    filteredShows = filteredShows.filter(s => s.name.toLowerCase().includes(searchQuery));
-  }
+  const filteredShows = getShowsForTab(currentTab, true);
 
-  // Update Category Info Header
   const categoryTitles = {
     'current': 'Current Shows',
     'hiatus': 'On Hiatus',
     'cancelled': 'Archived Shows'
   };
-  
+
   const catTitleEl = document.getElementById('category-title');
   const catCountEl = document.getElementById('category-count');
   if (catTitleEl) catTitleEl.textContent = categoryTitles[currentTab] || 'Shows';
   if (catCountEl) catCountEl.textContent = `${filteredShows.length} show${filteredShows.length === 1 ? '' : 's'}`;
-  
-  // Sort
+
   if (currentSort === 'alpha') {
-    filteredShows.sort((a, b) => a.name.localeCompare(b.name));
+    filteredShows.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   } else if (currentSort === 'date') {
     filteredShows.sort((a, b) => {
-      const dateA = a.next_episode_to_air && a.next_episode_to_air.air_date ? new Date(a.next_episode_to_air.air_date) : new Date('2099-01-01');
-      const dateB = b.next_episode_to_air && b.next_episode_to_air.air_date ? new Date(b.next_episode_to_air.air_date) : new Date('2099-01-01');
+      const dateA = a.next_episode_to_air && a.next_episode_to_air.air_date ? parseAirDateLocal(a.next_episode_to_air.air_date) : new Date(2099, 0, 1);
+      const dateB = b.next_episode_to_air && b.next_episode_to_air.air_date ? parseAirDateLocal(b.next_episode_to_air.air_date) : new Date(2099, 0, 1);
       return dateA - dateB;
     });
   } else if (currentSort === 'popularity') {
     filteredShows.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
   }
-  
+
   if (filteredShows.length === 0) {
     container.innerHTML = `<div class="no-shows" style="text-align:center; padding: 50px;">No shows in this category.</div>`;
     return;
   }
-  
+
   let html = `<div class="shows-grid">`;
   filteredShows.forEach(show => {
-    const posterUrl = show.poster_path ? `${IMAGE_BASE}${show.poster_path}` : 'https://via.placeholder.com/500x750?text=No+Poster';
+    const posterUrl = show.poster_path ? `${IMAGE_BASE}${show.poster_path}` : PLACEHOLDER_POSTER;
     const smart = getSmartStatus(show);
+    const safeName = escapeHtml(show.name);
+    const safeLabel = escapeHtml(smart.label);
+    const safeDetail = escapeHtml(smart.detail);
     html += `
-      <div class="shows-grid-card">
-        <img src="${posterUrl}" alt="${show.name}" class="shows-grid-img" loading="lazy">
+      <div class="shows-grid-card" data-action="open-drawer" data-show-id="${escapeHtml(show.id)}" tabindex="0" role="button">
+        <img src="${posterUrl}" alt="${safeName}" class="shows-grid-img" loading="lazy">
         <div class="shows-grid-info">
-          <h3 class="shows-grid-title" title="${show.name}">${show.name}</h3>
+          <h3 class="shows-grid-title" title="${safeName}">${safeName}</h3>
           <div class="smart-badge-wrap">
-            <span class="smart-status-badge ${smart.badgeClass}">${smart.label}</span>
+            <span class="smart-status-badge ${escapeHtml(smart.badgeClass)}">${safeLabel}</span>
           </div>
-          <div class="shows-grid-detail" title="${smart.detail}">${smart.detail}</div>
+          <div class="shows-grid-detail" title="${safeDetail}">${safeDetail}</div>
         </div>
       </div>
     `;
@@ -1496,18 +2048,17 @@ function renderGridView(container) {
   container.innerHTML = html;
 }
 
-// Extract all episodes for a show that fall into a specific date range
 function getShowEpisodesInRange(show, startDate, endDate) {
   const episodes = [];
   const addedKeys = new Set();
-  
+
   const addEpIfInRange = (ep) => {
     if (!ep || !ep.air_date) return;
     const key = `S${ep.season_number}E${ep.episode_number}-${ep.air_date}`;
     if (addedKeys.has(key)) return;
-    
-    const epDate = new Date(ep.air_date + 'T00:00:00');
-    if (epDate >= startDate && epDate <= endDate) {
+
+    const epDate = parseAirDateLocal(ep.air_date);
+    if (epDate && epDate >= startDate && epDate <= endDate) {
       addedKeys.add(key);
       episodes.push({
         show,
@@ -1520,11 +2071,9 @@ function getShowEpisodesInRange(show, startDate, endDate) {
   if (Array.isArray(show.current_season_episodes) && show.current_season_episodes.length > 0) {
     show.current_season_episodes.forEach(addEpIfInRange);
   }
-  
   if (show.next_episode_to_air) addEpIfInRange(show.next_episode_to_air);
   if (show.last_episode_to_air) addEpIfInRange(show.last_episode_to_air);
 
-  // If a future season has an announced premiere date but no episodes in current_season_episodes, synthesize a premiere card
   if (Array.isArray(show.seasons)) {
     show.seasons.forEach(s => {
       if (s.season_number > 0 && s.air_date) {
@@ -1545,15 +2094,129 @@ function getShowEpisodesInRange(show, startDate, endDate) {
   return episodes;
 }
 
+function getUpcomingEpisodesPreview(afterDate, limit = 3) {
+  const upcoming = [];
+  const seen = new Set();
+  const afterMidnight = getLocalMidnight(afterDate);
+
+  globalShowsData.forEach(show => {
+    if (searchQuery && !(show.name || '').toLowerCase().includes(searchQuery)) return;
+    const smart = getSmartStatus(show);
+    if (smart.type === 'ended') return;
+
+    const candidates = [];
+    if (show.next_episode_to_air) candidates.push(show.next_episode_to_air);
+    if (Array.isArray(show.current_season_episodes)) candidates.push(...show.current_season_episodes);
+
+    candidates.forEach(ep => {
+      if (!ep || !ep.air_date) return;
+      const d = parseAirDateLocal(ep.air_date);
+      if (!d || d <= afterMidnight) return;
+      const key = `${show.id}-S${ep.season_number}E${ep.episode_number}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      upcoming.push({ show, episode: ep, dateObj: d });
+    });
+  });
+
+  upcoming.sort((a, b) => a.dateObj - b.dateObj);
+  return upcoming.slice(0, limit);
+}
+
+function renderWeekDaysBlock(days, endOfWeekDate) {
+  const activeDays = days.filter(d => d.shows.length > 0);
+  const quietDays = days.filter(d => d.shows.length === 0);
+
+  // Quiet week: zero episodes scheduled across all 7 days
+  if (activeDays.length === 0 && !showQuietDays) {
+    const nextUp = getUpcomingEpisodesPreview(endOfWeekDate, 3);
+    let nextUpHtml = '';
+    if (nextUp.length > 0) {
+      nextUpHtml = `
+        <div class="next-up-strip">
+          <div class="next-up-heading">Next Up After This Week</div>
+          <div class="next-up-grid">
+            ${nextUp.map(item => {
+              const posterUrl = item.show.poster_path ? `${IMAGE_BASE}${item.show.poster_path}` : PLACEHOLDER_POSTER;
+              const epCode = `S${String(item.episode.season_number).padStart(2, '0')}E${String(item.episode.episode_number).padStart(2, '0')}`;
+              const dateLabel = item.dateObj.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+              return `
+                <div class="next-up-card" data-action="open-drawer" data-show-id="${escapeHtml(item.show.id)}" data-season="${Number(item.episode.season_number)}" data-episode="${Number(item.episode.episode_number)}">
+                  <img src="${posterUrl}" alt="${escapeHtml(item.show.name)}" class="next-up-poster" loading="lazy">
+                  <div class="next-up-meta">
+                    <div class="next-up-show">${escapeHtml(item.show.name)}</div>
+                    <div class="next-up-ep">${escapeHtml(epCode)} · ${escapeHtml(item.episode.name || 'TBA')}</div>
+                    <div class="next-up-date">${escapeHtml(dateLabel)}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="quiet-week-banner">
+        <div class="quiet-week-title">🌙 Quiet Week — Nothing Scheduled</div>
+        <div class="quiet-week-sub">All 7 days in this range are free of new episodes.</div>
+        ${nextUpHtml}
+        <button class="quiet-toggle-btn" data-action="toggle-quiet-days">Show empty 7-day grid</button>
+      </div>
+    `;
+  }
+
+  const daysToRender = showQuietDays ? days : activeDays;
+  const gridClass = (!showQuietDays && activeDays.length < 7) ? 'calendar-grid compact-active-grid' : 'calendar-grid';
+
+  let html = `<div class="${gridClass}">`;
+  daysToRender.forEach(day => {
+    day.shows.sort((a, b) => a.dateObj - b.dateObj);
+    const showsHtml = renderDayCardsHtml(day.shows);
+    html += `
+      <div class="day-col ${day.isToday ? 'current-day-col' : ''}">
+        <div class="day-header ${day.isToday ? 'today-highlight' : ''}">
+          <h2>${escapeHtml(day.name)}${day.isToday ? '<span class="today-pill-tag">Today</span>' : ''}</h2>
+          <span class="day-date">${escapeHtml(day.dateString)}</span>
+        </div>
+        <div class="day-content">
+          ${showsHtml}
+        </div>
+      </div>
+    `;
+  });
+  html += `</div>`;
+
+  // Compact Quiet Days Summary Strip
+  if (quietDays.length > 0) {
+    const chipsHtml = quietDays.map(d => {
+      const shortDay = d.name.slice(0, 3);
+      return `<span class="quiet-day-chip ${d.isToday ? 'quiet-day-today' : ''}">${escapeHtml(shortDay)} ${escapeHtml(d.dateString)}${d.isToday ? ' (Today)' : ''}</span>`;
+    }).join('');
+    html += `
+      <div class="quiet-days-strip">
+        <div class="quiet-days-chips">
+          <span class="quiet-days-label">🌙 Quiet days (${quietDays.length}):</span>
+          ${chipsHtml}
+        </div>
+        <button class="quiet-toggle-btn" data-action="toggle-quiet-days">
+          ${showQuietDays ? 'Collapse quiet days' : 'Show all 7 days'}
+        </button>
+      </div>
+    `;
+  }
+
+  return html;
+}
+
 function renderCalendarView(container) {
   const today = new Date();
-  
   if (currentScope === 'month') {
-    renderMonthView(container, today);
+    return renderMonthView(container, today);
   } else if (currentScope === '2week') {
-    render2WeekView(container, today);
+    return render2WeekView(container, today);
   } else {
-    render1WeekView(container, today);
+    return render1WeekView(container, today);
   }
 }
 
@@ -1561,37 +2224,39 @@ function renderCalendarView(container) {
 function render1WeekView(container, today) {
   const currentDay = today.getDay();
   const diffToMonday = today.getDate() - currentDay + (currentDay === 0 ? -6 : 1) + (currentOffset * 7);
-  
+
   const startOfWeek = new Date(today.getFullYear(), today.getMonth(), diffToMonday, 0, 0, 0, 0);
   const endOfWeek = new Date(startOfWeek);
   endOfWeek.setDate(startOfWeek.getDate() + 6);
   endOfWeek.setHours(23, 59, 59, 999);
 
-  // Update Range Label
   const rangeLabel = document.getElementById('schedule-range-label');
   if (rangeLabel) {
     const startStr = startOfWeek.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     const endStr = endOfWeek.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: startOfWeek.getFullYear() !== endOfWeek.getFullYear() ? 'numeric' : undefined });
-    if (currentOffset === 0) {
-      rangeLabel.textContent = `This Week (${startStr} – ${endStr})`;
-    } else {
-      rangeLabel.textContent = `${startStr} – ${endStr}`;
-    }
+    rangeLabel.textContent = currentOffset === 0
+      ? `This Week (${startStr} – ${endStr})`
+      : `${startStr} – ${endStr}`;
   }
 
-  const days = [
-    { name: 'Monday', id: 1, shows: [] },
-    { name: 'Tuesday', id: 2, shows: [] },
-    { name: 'Wednesday', id: 3, shows: [] },
-    { name: 'Thursday', id: 4, shows: [] },
-    { name: 'Friday', id: 5, shows: [] },
-    { name: 'Saturday', id: 6, shows: [] },
-    { name: 'Sunday', id: 0, shows: [] }
-  ];
+  const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+  const dayIds = [1, 2, 3, 4, 5, 6, 0];
+  const days = dayNames.map((name, idx) => {
+    const columnDate = new Date(startOfWeek);
+    columnDate.setDate(startOfWeek.getDate() + idx);
+    return {
+      name,
+      id: dayIds[idx],
+      dateObj: columnDate,
+      dateString: columnDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
+      isToday: columnDate.toDateString() === today.toDateString(),
+      shows: []
+    };
+  });
 
-  // Collect matching episodes
+  let totalMatched = 0;
   globalShowsData.forEach(show => {
-    if (searchQuery && !show.name.toLowerCase().includes(searchQuery)) return;
+    if (searchQuery && !(show.name || '').toLowerCase().includes(searchQuery)) return;
     const smart = getSmartStatus(show);
     if (smart.type === 'ended') return;
 
@@ -1601,77 +2266,49 @@ function render1WeekView(container, today) {
       const targetDay = days.find(d => d.id === dayOfWeek);
       if (targetDay) {
         targetDay.shows.push(item);
+        totalMatched++;
       }
     });
   });
 
-  let html = `<div class="calendar-grid">`;
-  days.forEach(day => {
-    day.shows.sort((a, b) => a.dateObj - b.dateObj);
-    
-    const columnDate = new Date(startOfWeek);
-    const dayOffset = day.id === 0 ? 6 : day.id - 1;
-    columnDate.setDate(columnDate.getDate() + dayOffset);
-    const dateString = columnDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    
-    const isToday = columnDate.toDateString() === today.toDateString();
-    let showsHtml = renderDayCardsHtml(day.shows);
-
-    html += `
-      <div class="day-col ${isToday ? 'current-day-col' : ''}">
-        <div class="day-header ${isToday ? 'today-highlight' : ''}">
-          <h2>${day.name}</h2>
-          <span class="day-date">${dateString}</span>
-        </div>
-        <div class="day-content">
-          ${showsHtml}
-        </div>
-      </div>
-    `;
-  });
-  html += `</div>`;
-  container.innerHTML = html;
+  container.innerHTML = renderWeekDaysBlock(days, endOfWeek);
+  return totalMatched;
 }
 
-// 2-Week Schedule Renderer (Stacked 7-day rows)
+// 2-Week Schedule Renderer
 function render2WeekView(container, today) {
   const currentDay = today.getDay();
   const diffToMonday = today.getDate() - currentDay + (currentDay === 0 ? -6 : 1) + (currentOffset * 14);
-  
+
   const startOf2Weeks = new Date(today.getFullYear(), today.getMonth(), diffToMonday, 0, 0, 0, 0);
   const endOf2Weeks = new Date(startOf2Weeks);
   endOf2Weeks.setDate(startOf2Weeks.getDate() + 13);
   endOf2Weeks.setHours(23, 59, 59, 999);
 
-  // Update Range Label
   const rangeLabel = document.getElementById('schedule-range-label');
   if (rangeLabel) {
     const startStr = startOf2Weeks.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     const endStr = endOf2Weeks.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    if (currentOffset === 0) {
-      rangeLabel.textContent = `2 Weeks (${startStr} – ${endStr})`;
-    } else {
-      rangeLabel.textContent = `${startStr} – ${endStr}`;
-    }
+    rangeLabel.textContent = currentOffset === 0
+      ? `2 Weeks (${startStr} – ${endStr})`
+      : `${startStr} – ${endStr}`;
   }
 
-  // Define Week 1 & Week 2
   const weeks = [
     { name: 'Week 1', startOffset: 0, days: [] },
     { name: 'Week 2', startOffset: 7, days: [] }
   ];
 
+  const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
   weeks.forEach(w => {
     const weekStart = new Date(startOf2Weeks);
     weekStart.setDate(weekStart.getDate() + w.startOffset);
     const weekEnd = new Date(weekStart);
     weekEnd.setDate(weekStart.getDate() + 6);
     weekEnd.setHours(23, 59, 59, 999);
-    
+
     w.startDate = weekStart;
     w.endDate = weekEnd;
-    
-    const dayNames = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
     w.days = dayNames.map((name, idx) => {
       const dayDate = new Date(weekStart);
       dayDate.setDate(weekStart.getDate() + idx);
@@ -1685,9 +2322,9 @@ function render2WeekView(container, today) {
     });
   });
 
-  // Distribute shows into weeks & days
+  let totalMatched = 0;
   globalShowsData.forEach(show => {
-    if (searchQuery && !show.name.toLowerCase().includes(searchQuery)) return;
+    if (searchQuery && !(show.name || '').toLowerCase().includes(searchQuery)) return;
     const smart = getSmartStatus(show);
     if (smart.type === 'ended') return;
 
@@ -1698,6 +2335,7 @@ function render2WeekView(container, today) {
         const targetDay = w.days.find(d => d.dateObj.toDateString() === itemDateStr);
         if (targetDay) {
           targetDay.shows.push(item);
+          totalMatched++;
         }
       });
     });
@@ -1707,44 +2345,22 @@ function render2WeekView(container, today) {
   weeks.forEach(w => {
     const wStartStr = w.startDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
     const wEndStr = w.endDate.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    
     html += `
       <div class="week-section">
         <div class="week-row-header">
-          <span class="week-title">${w.name}:</span>
-          <span class="week-range">${wStartStr} – ${wEndStr}</span>
+          <span class="week-title">${escapeHtml(w.name)}:</span>
+          <span class="week-range">${escapeHtml(wStartStr)} – ${escapeHtml(wEndStr)}</span>
         </div>
-        <div class="calendar-grid">
-    `;
-
-    w.days.forEach(day => {
-      day.shows.sort((a, b) => a.dateObj - b.dateObj);
-      let showsHtml = renderDayCardsHtml(day.shows);
-
-      html += `
-        <div class="day-col ${day.isToday ? 'current-day-col' : ''}">
-          <div class="day-header ${day.isToday ? 'today-highlight' : ''}">
-            <h2>${day.name}</h2>
-            <span class="day-date">${day.dateString}</span>
-          </div>
-          <div class="day-content">
-            ${showsHtml}
-          </div>
-        </div>
-      `;
-    });
-
-    html += `
-        </div>
+        ${renderWeekDaysBlock(w.days, w.endDate)}
       </div>
     `;
   });
   html += `</div>`;
-
   container.innerHTML = html;
+  return totalMatched;
 }
 
-// Helper to render standard poster cards for a day column
+// Helper to render standard poster cards for a day column (zero inline onclick)
 function renderDayCardsHtml(showsList) {
   if (!showsList || showsList.length === 0) {
     return `<div class="no-shows">Nothing scheduled</div>`;
@@ -1753,35 +2369,48 @@ function renderDayCardsHtml(showsList) {
   let showsHtml = '';
   showsList.forEach(item => {
     const showId = item.show.id || item.show.tmdb_id;
-    const posterUrl = item.show.backdrop_path ? `${IMAGE_BASE}${item.show.backdrop_path}` : (item.show.poster_path ? `${IMAGE_BASE}${item.show.poster_path}` : 'https://via.placeholder.com/500x281?text=No+Image');
-    const epStr = `S${item.episode.season_number.toString().padStart(2, '0')} E${item.episode.episode_number.toString().padStart(2, '0')}`;
+    const posterUrl = item.show.backdrop_path
+      ? `${IMAGE_BASE}${item.show.backdrop_path}`
+      : (item.show.poster_path ? `${IMAGE_BASE}${item.show.poster_path}` : PLACEHOLDER_BACKDROP);
+    const epStr = `S${String(item.episode.season_number).padStart(2, '0')} E${String(item.episode.episode_number).padStart(2, '0')}`;
     const dateStr = item.dateObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
-    
+
     const isPremiere = item.episode.episode_number === 1;
     const isFinale = item.episode.episode_type === 'finale';
-    
+
     let badgeHtml = '';
     if (isPremiere) {
       badgeHtml = `<div class="badge-soon">Season Premiere</div>`;
     } else if (isFinale) {
       badgeHtml = `<div class="badge-soon" style="background: #f59e0b; box-shadow: 0 2px 8px rgba(245, 158, 11, 0.5);">Season Finale</div>`;
     }
-    
+
     const epKey = `${showId}-S${item.episode.season_number}E${item.episode.episode_number}`;
     const isWatched = !!watchedHistory[epKey];
-    
+    const safeName = escapeHtml(item.show.name);
+
     showsHtml += `
-      <div class="poster-card ${badgeHtml ? 'airing-soon' : ''} ${isWatched ? 'watched-card' : ''}">
+      <div class="poster-card ${badgeHtml ? 'airing-soon' : ''} ${isWatched ? 'watched-card' : ''}"
+           data-action="open-drawer"
+           data-show-id="${escapeHtml(showId)}"
+           data-season="${Number(item.episode.season_number)}"
+           data-episode="${Number(item.episode.episode_number)}">
         <div class="poster-img-container">
-          <img src="${posterUrl}" alt="${item.show.name}" class="poster-img" loading="lazy">
+          <img src="${posterUrl}" alt="${safeName}" class="poster-img" loading="lazy">
           ${badgeHtml}
         </div>
         <div class="poster-info">
-          <h3 class="poster-title">${item.show.name}</h3>
+          <h3 class="poster-title" title="${safeName}">${safeName}</h3>
           <div class="poster-meta">
-            <span class="ep-badge">${epStr}</span>
-            <span class="ep-date">${dateStr}</span>
-            <button class="watch-btn ${isWatched ? 'watched-btn-active' : ''}" onclick="toggleWatched(${showId}, ${item.episode.season_number}, ${item.episode.episode_number})" title="${isWatched ? 'Mark unwatched' : 'Mark watched'}">
+            <span class="ep-badge">${escapeHtml(epStr)}</span>
+            <span class="ep-date">${escapeHtml(dateStr)}</span>
+            <button class="watch-btn ${isWatched ? 'watched-btn-active' : ''}"
+                    data-action="toggle-watched"
+                    data-show-id="${escapeHtml(showId)}"
+                    data-season="${Number(item.episode.season_number)}"
+                    data-episode="${Number(item.episode.episode_number)}"
+                    title="${isWatched ? 'Mark unwatched' : 'Mark watched'}"
+                    aria-label="${isWatched ? 'Mark unwatched' : 'Mark watched'}">
               ${isWatched ? '✔' : '○'}
             </button>
           </div>
@@ -1797,30 +2426,25 @@ function renderMonthView(container, today) {
   const targetMonth = new Date(today.getFullYear(), today.getMonth() + currentOffset, 1);
   const year = targetMonth.getFullYear();
   const month = targetMonth.getMonth();
-  
-  // First and last day of target month
+
   const firstDayOfMonth = new Date(year, month, 1);
   const lastDayOfMonth = new Date(year, month + 1, 0, 23, 59, 59, 999);
 
-  // Update Range Label
   const rangeLabel = document.getElementById('schedule-range-label');
   if (rangeLabel) {
     rangeLabel.textContent = firstDayOfMonth.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
   }
 
-  // Calendar Grid Start: find Monday on or before the 1st
-  const firstDayWeekday = firstDayOfMonth.getDay(); // 0 = Sun, 1 = Mon ...
+  const firstDayWeekday = firstDayOfMonth.getDay();
   const startOffset = firstDayWeekday === 0 ? 6 : firstDayWeekday - 1;
   const gridStart = new Date(year, month, 1 - startOffset, 0, 0, 0, 0);
 
-  // Calendar Grid End: find Sunday on or after last day
   const lastDayWeekday = lastDayOfMonth.getDay();
   const endOffset = lastDayWeekday === 0 ? 0 : 7 - lastDayWeekday;
   const gridEnd = new Date(year, month + 1, 0 + endOffset, 23, 59, 59, 999);
 
-  // Build Day Cells
   const calendarCells = [];
-  let curr = new Date(gridStart);
+  const curr = new Date(gridStart);
   while (curr <= gridEnd) {
     calendarCells.push({
       dateObj: new Date(curr),
@@ -1832,9 +2456,9 @@ function renderMonthView(container, today) {
     curr.setDate(curr.getDate() + 1);
   }
 
-  // Match shows in active grid window
+  let totalMatched = 0;
   globalShowsData.forEach(show => {
-    if (searchQuery && !show.name.toLowerCase().includes(searchQuery)) return;
+    if (searchQuery && !(show.name || '').toLowerCase().includes(searchQuery)) return;
     const smart = getSmartStatus(show);
     if (smart.type === 'ended') return;
 
@@ -1844,6 +2468,7 @@ function renderMonthView(container, today) {
       const targetCell = calendarCells.find(c => c.dateObj.toDateString() === itemDateStr);
       if (targetCell) {
         targetCell.shows.push(item);
+        if (targetCell.isCurrentMonth) totalMatched++;
       }
     });
   });
@@ -1859,36 +2484,47 @@ function renderMonthView(container, today) {
 
   calendarCells.forEach(cell => {
     cell.shows.sort((a, b) => a.dateObj - b.dateObj);
-    
+
     let showsHtml = '';
     cell.shows.forEach(item => {
       const showId = item.show.id || item.show.tmdb_id;
-      const posterUrl = item.show.poster_path ? `${IMAGE_BASE}${item.show.poster_path}` : (item.show.backdrop_path ? `${IMAGE_BASE}${item.show.backdrop_path}` : 'https://via.placeholder.com/100x150?text=TV');
+      const posterUrl = item.show.poster_path
+        ? `${IMAGE_BASE}${item.show.poster_path}`
+        : (item.show.backdrop_path ? `${IMAGE_BASE}${item.show.backdrop_path}` : PLACEHOLDER_POSTER);
       const epStr = `S${item.episode.season_number}E${item.episode.episode_number}`;
       const isPremiere = item.episode.episode_number === 1;
       const isFinale = item.episode.episode_type === 'finale';
-      
+
       let badgeHtml = '';
-      if (isPremiere) {
-        badgeHtml = `<span class="badge-mini-premiere">Premiere</span>`;
-      } else if (isFinale) {
-        badgeHtml = `<span class="badge-mini-finale">Finale</span>`;
-      }
+      if (isPremiere) badgeHtml = `<span class="badge-mini-premiere">Premiere</span>`;
+      else if (isFinale) badgeHtml = `<span class="badge-mini-finale">Finale</span>`;
 
       const epKey = `${showId}-S${item.episode.season_number}E${item.episode.episode_number}`;
       const isWatched = !!watchedHistory[epKey];
+      const safeName = escapeHtml(item.show.name);
 
       showsHtml += `
-        <div class="month-show-card ${isWatched ? 'watched-card' : ''}" title="${item.show.name} - ${epStr}">
-          <img src="${posterUrl}" alt="${item.show.name}" class="month-show-img" loading="lazy">
+        <div class="month-show-card ${isWatched ? 'watched-card' : ''}"
+             title="${safeName} - ${escapeHtml(epStr)}"
+             data-action="open-drawer"
+             data-show-id="${escapeHtml(showId)}"
+             data-season="${Number(item.episode.season_number)}"
+             data-episode="${Number(item.episode.episode_number)}">
+          <img src="${posterUrl}" alt="${safeName}" class="month-show-img" loading="lazy">
           <div class="month-show-details">
-            <span class="month-show-title">${item.show.name}</span>
+            <span class="month-show-title">${safeName}</span>
             <div class="month-show-sub">
-              <span class="month-ep-badge">${epStr}</span>
+              <span class="month-ep-badge">${escapeHtml(epStr)}</span>
               ${badgeHtml}
             </div>
           </div>
-          <button class="watch-btn-mini ${isWatched ? 'watched-active' : ''}" onclick="toggleWatched(${showId}, ${item.episode.season_number}, ${item.episode.episode_number})" title="${isWatched ? 'Watched' : 'Mark Watched'}">
+          <button class="watch-btn-mini ${isWatched ? 'watched-active' : ''}"
+                  data-action="toggle-watched"
+                  data-show-id="${escapeHtml(showId)}"
+                  data-season="${Number(item.episode.season_number)}"
+                  data-episode="${Number(item.episode.episode_number)}"
+                  title="${isWatched ? 'Watched' : 'Mark Watched'}"
+                  aria-label="${isWatched ? 'Mark unwatched' : 'Mark watched'}">
             ${isWatched ? '✔' : '○'}
           </button>
         </div>
@@ -1913,6 +2549,218 @@ function renderMonthView(container, today) {
   `;
 
   container.innerHTML = html;
+  return totalMatched;
+}
+
+// =========================================================================
+// EPISODE / SHOW DETAIL SLIDE-OVER DRAWER
+// =========================================================================
+
+function openDetailDrawer(showId, focusSeason = null, focusEpisode = null) {
+  const show = globalShowsData.find(s => String(s.id) === String(showId));
+  if (!show) return;
+
+  activeDrawerContext = { showId: show.id, season: focusSeason, episode: focusEpisode };
+
+  const backdrop = document.getElementById('detail-drawer-backdrop');
+  const content = document.getElementById('detail-drawer-content');
+  if (!backdrop || !content) return;
+
+  const smart = getSmartStatus(show);
+  const heroImg = show.backdrop_path
+    ? `${IMAGE_BASE}${show.backdrop_path}`
+    : (show.poster_path ? `${IMAGE_BASE}${show.poster_path}` : PLACEHOLDER_BACKDROP);
+
+  // Determine spotlight episode (explicitly clicked episode, else next upcoming, else last aired)
+  let spotlightEp = null;
+  if (focusSeason !== null && focusEpisode !== null) {
+    if (Array.isArray(show.current_season_episodes)) {
+      spotlightEp = show.current_season_episodes.find(
+        e => Number(e.season_number) === Number(focusSeason) && Number(e.episode_number) === Number(focusEpisode)
+      );
+    }
+    if (!spotlightEp && show.next_episode_to_air &&
+        Number(show.next_episode_to_air.season_number) === Number(focusSeason) &&
+        Number(show.next_episode_to_air.episode_number) === Number(focusEpisode)) {
+      spotlightEp = show.next_episode_to_air;
+    }
+    if (!spotlightEp && show.last_episode_to_air &&
+        Number(show.last_episode_to_air.season_number) === Number(focusSeason) &&
+        Number(show.last_episode_to_air.episode_number) === Number(focusEpisode)) {
+      spotlightEp = show.last_episode_to_air;
+    }
+  }
+  if (!spotlightEp) {
+    spotlightEp = show.next_episode_to_air || show.last_episode_to_air || null;
+  }
+
+  const year = show.first_air_date ? show.first_air_date.slice(0, 4) : '';
+  const runtime = (spotlightEp && spotlightEp.runtime) || show.episode_run_time;
+  const genresHtml = Array.isArray(show.genres) && show.genres.length > 0
+    ? show.genres.map(g => `<span class="drawer-pill">${escapeHtml(g)}</span>`).join('')
+    : '';
+
+  let spotlightHtml = '';
+  if (spotlightEp && spotlightEp.air_date) {
+    const epCode = `S${String(spotlightEp.season_number).padStart(2, '0')}E${String(spotlightEp.episode_number).padStart(2, '0')}`;
+    const epDateObj = parseAirDateLocal(spotlightEp.air_date);
+    const epDateStr = epDateObj
+      ? epDateObj.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })
+      : spotlightEp.air_date;
+    const todayMidnight = getLocalMidnight();
+    let countdownText = '';
+    if (epDateObj) {
+      const diff = Math.round((epDateObj - todayMidnight) / (1000 * 60 * 60 * 24));
+      if (diff === 0) countdownText = ' · Airs Today';
+      else if (diff === 1) countdownText = ' · Airs Tomorrow';
+      else if (diff > 1) countdownText = ` · In ${diff} days`;
+    }
+    const epKey = `${show.id}-S${spotlightEp.season_number}E${spotlightEp.episode_number}`;
+    const isWatched = !!watchedHistory[epKey];
+
+    spotlightHtml = `
+      <div class="drawer-episode-spotlight">
+        <div class="drawer-ep-top">
+          <span class="drawer-ep-code">${escapeHtml(epCode)}</span>
+          <span class="drawer-ep-date">${escapeHtml(epDateStr)}${escapeHtml(countdownText)}</span>
+        </div>
+        <div class="drawer-ep-title">${escapeHtml(spotlightEp.name || 'Episode TBA')}</div>
+        ${spotlightEp.overview ? `<p class="drawer-ep-overview">${escapeHtml(spotlightEp.overview)}</p>` : ''}
+        <button class="drawer-watch-cta ${isWatched ? 'watched-active' : ''}"
+                data-action="toggle-watched"
+                data-show-id="${escapeHtml(show.id)}"
+                data-season="${Number(spotlightEp.season_number)}"
+                data-episode="${Number(spotlightEp.episode_number)}">
+          ${isWatched ? '✔ Watched' : '○ Mark Episode Watched'}
+        </button>
+      </div>
+    `;
+  }
+
+  // Season Episodes List + Bulk Season Watch Toggle
+  let episodesSectionHtml = '';
+  const seasonEps = Array.isArray(show.current_season_episodes) ? show.current_season_episodes : [];
+  if (seasonEps.length > 0) {
+    const activeSeasonNum = (spotlightEp && spotlightEp.season_number) || seasonEps[seasonEps.length - 1].season_number;
+    const epsInSeason = seasonEps
+      .filter(e => Number(e.season_number) === Number(activeSeasonNum))
+      .sort((a, b) => Number(a.episode_number) - Number(b.episode_number));
+
+    if (epsInSeason.length > 0) {
+      const allWatched = epsInSeason.every(ep => !!watchedHistory[`${show.id}-S${ep.season_number}E${ep.episode_number}`]);
+      const rowsHtml = epsInSeason.map(ep => {
+        const epKey = `${show.id}-S${ep.season_number}E${ep.episode_number}`;
+        const isWatched = !!watchedHistory[epKey];
+        const code = `S${String(ep.season_number).padStart(2, '0')}E${String(ep.episode_number).padStart(2, '0')}`;
+        const dObj = parseAirDateLocal(ep.air_date);
+        const dLabel = dObj ? dObj.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : (ep.air_date || 'TBA');
+        return `
+          <div class="drawer-ep-row ${isWatched ? 'watched-row' : ''}">
+            <button class="watch-btn ${isWatched ? 'watched-btn-active' : ''}"
+                    data-action="toggle-watched"
+                    data-show-id="${escapeHtml(show.id)}"
+                    data-season="${Number(ep.season_number)}"
+                    data-episode="${Number(ep.episode_number)}"
+                    title="${isWatched ? 'Mark unwatched' : 'Mark watched'}">
+              ${isWatched ? '✔' : '○'}
+            </button>
+            <div class="drawer-ep-row-info">
+              <div class="drawer-ep-row-title">${escapeHtml(code)} · ${escapeHtml(ep.name || 'TBA')}</div>
+              <div class="drawer-ep-row-sub">${escapeHtml(dLabel)}${ep.runtime ? ` · ${escapeHtml(ep.runtime)}m` : ''}</div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      episodesSectionHtml = `
+        <div>
+          <div class="drawer-section-title">
+            <span>Season ${escapeHtml(activeSeasonNum)} Episodes (${epsInSeason.length})</span>
+            <button class="drawer-bulk-btn"
+                    data-action="mark-season-watched"
+                    data-show-id="${escapeHtml(show.id)}"
+                    data-season="${Number(activeSeasonNum)}">
+              ${allWatched ? 'Unmark Season' : 'Mark Season Watched'}
+            </button>
+          </div>
+          <div class="drawer-episodes-list">${rowsHtml}</div>
+        </div>
+      `;
+    }
+  }
+
+  const adminRemoveHtml = isAdminUser
+    ? `
+      <div class="drawer-admin-danger">
+        <button class="drawer-remove-btn" data-action="remove-show" data-show-id="${escapeHtml(show.id)}">
+          🗑️ Remove Show from Watchlist
+        </button>
+      </div>
+    `
+    : '';
+
+  content.innerHTML = `
+    <div class="drawer-hero">
+      <img src="${heroImg}" alt="${escapeHtml(show.name)}" class="drawer-hero-img">
+      <div class="drawer-hero-gradient"></div>
+      <button class="drawer-close-btn" data-action="close-drawer" aria-label="Close drawer">×</button>
+      <div class="drawer-hero-overlay">
+        <h2 id="drawer-show-title" class="drawer-show-title">${escapeHtml(show.name)}</h2>
+        <div class="drawer-meta-pills">
+          <span class="smart-status-badge ${escapeHtml(smart.badgeClass)}">${escapeHtml(smart.label)}</span>
+          ${show.network ? `<span class="drawer-pill drawer-pill-network">${escapeHtml(show.network)}</span>` : ''}
+          ${show.vote_average ? `<span class="drawer-pill drawer-pill-rating">★ ${escapeHtml(show.vote_average)}</span>` : ''}
+          ${runtime ? `<span class="drawer-pill">${escapeHtml(runtime)} min</span>` : ''}
+          ${year ? `<span class="drawer-pill">${escapeHtml(year)}</span>` : ''}
+          ${genresHtml}
+        </div>
+      </div>
+    </div>
+    <div class="drawer-body">
+      ${spotlightHtml}
+      <div>
+        <div class="drawer-section-title"><span>Overview</span><span>${escapeHtml(smart.detail)}</span></div>
+        <p class="drawer-synopsis">${escapeHtml(show.overview || 'No synopsis available for this series.')}</p>
+      </div>
+      ${episodesSectionHtml}
+      ${adminRemoveHtml}
+    </div>
+  `;
+
+  backdrop.classList.remove('hidden');
+  backdrop.setAttribute('aria-hidden', 'false');
+}
+
+function closeDetailDrawer() {
+  const backdrop = document.getElementById('detail-drawer-backdrop');
+  if (backdrop) {
+    backdrop.classList.add('hidden');
+    backdrop.setAttribute('aria-hidden', 'true');
+  }
+  activeDrawerContext = null;
+}
+
+function handleToggleSeasonWatched(showId, seasonNum) {
+  const show = globalShowsData.find(s => String(s.id) === String(showId));
+  if (!show || !Array.isArray(show.current_season_episodes)) return;
+
+  const epsInSeason = show.current_season_episodes.filter(e => Number(e.season_number) === Number(seasonNum));
+  if (epsInSeason.length === 0) return;
+
+  const allWatched = epsInSeason.every(ep => !!watchedHistory[`${show.id}-S${ep.season_number}E${ep.episode_number}`]);
+  epsInSeason.forEach(ep => {
+    const key = `${show.id}-S${ep.season_number}E${ep.episode_number}`;
+    if (allWatched) {
+      delete watchedHistory[key];
+    } else {
+      watchedHistory[key] = true;
+    }
+  });
+
+  safeLocalStorageSet('tvshows-watched', JSON.stringify(watchedHistory));
+  renderView();
+  openDetailDrawer(show.id, activeDrawerContext ? activeDrawerContext.season : null, activeDrawerContext ? activeDrawerContext.episode : null);
+  showToast(allWatched ? `Unmarked Season ${seasonNum} episodes.` : `Marked Season ${seasonNum} as watched!`);
 }
 
 init();
